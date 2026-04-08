@@ -2,6 +2,7 @@ import asyncio
 import copy
 import inspect
 import logging
+import time
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
@@ -134,6 +135,14 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         sampling_params["max_new_tokens"] >= 0
     ), f"max_new_tokens: {sampling_params['max_new_tokens']} should not be less than 0"
     if sampling_params["max_new_tokens"] == 0:
+        # For first-turn truncation (prompt already consumes context window),
+        # preserve prompt tokens so total_length is still valid downstream.
+        if len(sample.response) == 0 and not sample.tokens:
+            sample.tokens = prompt_ids
+        # Keep rollout_log_probs response-aligned even for zero-length generation,
+        # so downstream batching never sees None for this field.
+        if sample.rollout_log_probs is None:
+            sample.rollout_log_probs = []
         sample.status = Sample.Status.TRUNCATED
         return sample
 
@@ -252,20 +261,29 @@ async def generate_and_rm(
     if isinstance(sample, list):
         samples = sample
         if any([sample.status == Sample.Status.ABORTED for sample in samples]):
+            for sample in samples:
+                if sample.reward is None:
+                    sample.reward = 0.0
             return samples
 
         # for multi agent system, the reward of some sample is calculated during generation.
         samples_need_reward = [sample for sample in samples if sample.reward is None]
+        _rm_t0 = time.monotonic()
         rewards = await batched_async_rm(args, samples_need_reward)
+        _rm_elapsed = time.monotonic() - _rm_t0
         for sample, reward in zip(samples_need_reward, rewards, strict=False):
             sample.reward = reward
+            sample.non_generation_time += _rm_elapsed
         return samples
     else:
         if sample.status == Sample.Status.ABORTED:
+            sample.reward = 0.0
             return sample
         # for multi-turn environment, a reward could be assigned to the agent.
         if sample.reward is None:
+            _rm_t0 = time.monotonic()
             sample.reward = await async_rm(args, sample)
+            sample.non_generation_time += time.monotonic() - _rm_t0
 
     return sample
 
@@ -297,9 +315,12 @@ async def generate_and_rm_group(
 
     # for the rm that need the whole group, we will do the rm here
     if not state.aborted and args.group_rm:
+        _rm_t0 = time.monotonic()
         rewards = await batched_async_rm(args, group)
+        _rm_elapsed = time.monotonic() - _rm_t0
         for sample, reward in zip(group, rewards, strict=False):
             sample.reward = reward
+            sample.non_generation_time += _rm_elapsed
 
     return group
 

@@ -179,7 +179,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 nargs="*",
                 default=None,
-                help="""List of regex patterns of parameter names to TRAIN. All other parameters will be FROZEN. 
+                help=r"""List of regex patterns of parameter names to TRAIN. All other parameters will be FROZEN. 
                         Supports Python regex syntax (re.search).
 
                         Examples:
@@ -413,6 +413,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "The custom function for logging eval rollout data. "
                     "def log_eval_rollout_data(rollout_id, args, data, extra_metrics) -> bool. "
                     "The return value indicates whether to skip the default logging. "
+                ),
+            )
+            parser.add_argument(
+                "--rollout-jsonl-dir",
+                type=str,
+                default=None,
+                help=(
+                    "Directory to save rollout JSONL logs. Passed to custom rollout log functions "
+                    "(e.g. search_r1_rollout_log) that write JSONL. If unset, those functions may skip writing or use their own default."
                 ),
             )
 
@@ -822,8 +831,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ],
                 default="grpo",
                 help=(
-                    "Advantage estimator to use. Note: on-policy distillation (OPD) is now orthogonal "
-                    "to the advantage estimator. Use --opd-kl-coef > 0 to enable OPD on top of any estimator."
+                    "Advantage estimator to use. With --use-opd, OPD is folded into the scalar reward "
+                    "so advantage is computed from combined_reward = task_reward + opd_kl_coef * (-mean(reverse_kl))."
                 ),
             )
             parser.add_argument(
@@ -858,6 +867,17 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Interval (in rollout steps) to update ref model from actor. If None, ref model is not updated.",
             )
             parser.add_argument("--entropy-coef", type=float, default=0.0, help="Entropy loss coef")
+            parser.add_argument(
+                "--toolcall-pg-loss-weight",
+                type=float,
+                default=1.0,
+                help=(
+                    "Multiplier applied to the policy-gradient loss for tool-calling tokens. "
+                    "E.g. 2.0 doubles the PG loss on tokens inside tool-call spans while leaving "
+                    "all other tokens unchanged. Requires rollout data to include 'responses' so "
+                    "that tool-call masks (opd_tool_call_masks) can be built. No-op when set to 1.0."
+                ),
+            )
             parser.add_argument("--gamma", type=float, default=1.0, help="PPO GAE gamma")
             parser.add_argument("--lambd", type=float, default=1.0, help="PPO GAE lambd")
             parser.add_argument("--normalize-advantages", action="store_true", default=False)
@@ -967,8 +987,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         def add_on_policy_distillation_arguments(parser):
             """Add on-policy distillation (OPD) related arguments.
 
-            OPD is orthogonal to advantage estimators and can be applied on top of
-            any estimator (GRPO, PPO, etc.) by adding a KL penalty to advantages.
+            OPD is folded into the scalar reward: combined_reward = task_reward + opd_kl_coef * (-mean(reverse_kl)).
+            Advantage is computed only from this combined reward (no separate KL penalty on advantages).
             """
             parser.add_argument(
                 "--use-opd",
@@ -994,6 +1014,139 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="On-policy distillation KL penalty coefficient. Default is 1.0.",
             )
             parser.add_argument(
+                "--opd-kl-center-advantage",
+                action="store_true",
+                default=True,
+                dest="opd_kl_center_advantage",
+                help=(
+                    "Subtract batch mean of OPD KL from advantages so gradients can be both positive and negative. Default True."
+                ),
+            )
+            parser.add_argument(
+                "--no-opd-kl-center-advantage",
+                action="store_false",
+                dest="opd_kl_center_advantage",
+                help="Disable OPD KL mean centering on advantages (legacy behavior).",
+            )
+            parser.add_argument(
+                "--opd-mode",
+                type=str,
+                choices=["naive", "split_alpha"],
+                default="naive",
+                help=(
+                    "Which OPD objective is used for optimization: "
+                    "'naive' keeps the original OPD, "
+                    "'split_alpha' uses assistant-only tool/non-tool split with fixed alpha."
+                ),
+            )
+            parser.add_argument(
+                "--opd-tool-kl-alpha",
+                type=float,
+                default=0.5,
+                help=(
+                    "Fixed interpolation weight for OPD reverse-KL over assistant tokens: "
+                    "opd = alpha_tool * mean(tool_tokens) + alpha_answer * mean(answer_tokens) + "
+                    "(1 - alpha_tool - alpha_answer) * mean(other_non_tool_tokens)."
+                ),
+            )
+            parser.add_argument(
+                "--opd-answer-kl-alpha",
+                type=float,
+                default=0.0,
+                help=(
+                    "Weight for OPD reverse-KL on <answer>...</answer> tokens in split_alpha mode. "
+                    "Only used when --opd-use-answer-kl is set; otherwise answer tokens are merged into non-tool."
+                ),
+            )
+            parser.add_argument(
+                "--opd-split-alpha-top-p",
+                type=float,
+                default=1.0,
+                help=(
+                    "Top-p token filtering ratio for split_alpha OPD group means (tool/non-tool). "
+                    "1.0 keeps all tokens; lower values keep only highest reverse-KL tokens in each group."
+                ),
+            )
+            parser.add_argument(
+                "--opd-use-answer-kl",
+                action="store_true",
+                default=False,
+                dest="opd_use_answer_kl",
+                help=(
+                    "When set, treat <answer>...</answer> tokens as a separate OPD KL term (3-way: tool / answer / non-tool). "
+                    "When unset (default), answer tokens are merged into non-tool (2-way: tool / non-tool)."
+                ),
+            )
+            parser.add_argument(
+                "--opd-alpha-pos",
+                type=float,
+                default=None,
+                help=(
+                    "Outcome-aware OPD coefficient for positive samples. "
+                    "When set together with --opd-alpha-neg, per-sample OPD weight is "
+                    "alpha = alpha_pos * y + alpha_neg * (1-y), where y is clipped outcome reward in [0,1]."
+                ),
+            )
+            parser.add_argument(
+                "--opd-alpha-neg",
+                type=float,
+                default=None,
+                help=(
+                    "Outcome-aware OPD coefficient for negative samples. "
+                    "Requires --opd-alpha-pos to be set."
+                ),
+            )
+            parser.add_argument(
+                "--disable-opd-key-token-mask",
+                action="store_false",
+                dest="opd_use_key_token_mask",
+                help=(
+                    "Disable OPD key-token masking. "
+                    "By default, OPD KL is only applied on key tokens (e.g., <answer> span when provided)."
+                ),
+            )
+            parser.add_argument(
+                "--disable-opd-sequence-kl",
+                action="store_false",
+                dest="opd_use_sequence_kl",
+                help=(
+                    "Disable sequence-level OPD KL aggregation. "
+                    "By default, OPD computes one sequence KL scalar on key tokens and applies it back to those tokens."
+                ),
+            )
+            parser.add_argument(
+                "--opd-sequence-kl-denom-cap",
+                type=int,
+                default=-1,
+                help=(
+                    "Cap for sequence-level OPD KL denominator on key-token count. "
+                    "Use <=0 to disable capping."
+                ),
+            )
+            parser.add_argument(
+                "--opd-sequence-kl-agg",
+                type=str,
+                choices=["mean", "p90", "topk_mean", "topn_mean"],
+                default="mean",
+                help=(
+                    "Aggregation used to compute sequence-level reverse KL on selected OPD tokens. "
+                    "'mean' uses masked mean (with optional denominator cap), "
+                    "'p90' uses the 90th percentile, 'topk_mean' averages the largest-k values based on "
+                    "a ratio (--opd-sequence-kl-topk-ratio) optionally capped by --opd-sequence-kl-denom-cap, "
+                    "and 'topn_mean' averages the largest-N values where N is given directly by "
+                    "--opd-sequence-kl-denom-cap."
+                ),
+            )
+            parser.add_argument(
+                "--opd-sequence-kl-topk-ratio",
+                type=float,
+                default=0.1,
+                help=(
+                    "When --opd-sequence-kl-agg=topk_mean, use this ratio of largest reverse-KL tokens "
+                    "to compute the sequence-level scalar."
+                ),
+            )
+            parser.add_argument(
                 "--opd-teacher-load",
                 type=str,
                 default=None,
@@ -1004,6 +1157,149 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--opd-teacher-ckpt-step", type=int, default=None, help="The checkpoint step for OPD teacher model."
+            )
+            parser.add_argument(
+                "--opd-teacher-use-reference-ground-truth",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                help=(
+                    "Whether to expose reference ground-truth answer text to the OPD teacher input "
+                    "(sglang custom reward path)."
+                ),
+            )
+            parser.add_argument(
+                "--opd-teacher-reference-gt-field",
+                type=str,
+                default="ground_truth",
+                help=(
+                    "Field name in sample.label used to extract teacher reference answer text when "
+                    "--opd-teacher-use-reference-ground-truth is enabled."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-use-hint",
+                action="store_true",
+                default=False,
+                help=(
+                    "If set, append dataset 'hint' (sample.metadata['hint']) to the prompt in Search-R1 generate "
+                    "(e.g. generate_with_search_qwen3). Use for teacher eval when prompts include hints; leave unset for normal rollout."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-inject-source-docs",
+                action="store_true",
+                default=False,
+                help=(
+                    "If set, inject source docs text into Search-R1 OPD teacher input when available "
+                    "(used by examples/search-r1/search_r1_opd.py)."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-hop-chain-steps",
+                type=int,
+                default=0,
+                dest="search_r1_hop_chain_steps",
+                help=(
+                    "Append the first N entries of hop_chain to the last user message in search_agent.generate. "
+                    "0 = off; 1 = first step only; 2 = first two steps; etc. "
+                    "hop_chain comes from sample.metadata (JSONL extra_info.hop_chain)."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-hop-chain-step-variants",
+                type=str,
+                default="",
+                dest="search_r1_hop_chain_step_variants",
+                help=(
+                    "Comma-separated hop_chain step variants applied within the same prompt group "
+                    "(round-robin by sample index inside n_samples_per_prompt). "
+                    "Example: '2,0' runs both 2-hop and 0-hop prompts together in one group for reward-based optimization. "
+                    "If empty, falls back to --search-r1-hop-chain-steps."
+                ),
+            )
+            parser.add_argument(
+                "--opd-debug-logp-alignment",
+                action="store_true",
+                default=False,
+                help=(
+                    "Print per-position OPD alignment details (token id, student/teacher logp, and diff) "
+                    "during advantage computation for debugging."
+                ),
+            )
+            parser.add_argument(
+                "--opd-debug-logp-max-samples",
+                type=int,
+                default=2,
+                help="Maximum number of samples to print for OPD logp alignment debug.",
+            )
+            parser.add_argument(
+                "--opd-debug-logp-max-tokens",
+                type=int,
+                default=64,
+                help="Maximum number of response tokens to print per sample in OPD logp alignment debug.",
+            )
+            parser.add_argument(
+                "--opd-zero-positive-advantage",
+                action="store_true",
+                default=False,
+                help=(
+                    "Zero OPD KL penalty for positive/success samples while keeping GRPO advantage unchanged."
+                ),
+            )
+            parser.add_argument(
+                "--opd-outcome-selective-kl",
+                action="store_true",
+                default=False,
+                help=(
+                    "Apply outcome-aware sign filtering to OPD KL: keep KL<0 tokens for positive samples and "
+                    "KL>0 tokens for negative samples."
+                ),
+            )
+            parser.add_argument(
+                "--self-imitation-adv-on-success",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                dest="self_imitation_adv_on_success",
+                help=(
+                    "If set, successful samples (outcome/raw reward == 1) overwrite OPD penalty with "
+                    "-success_self_imitation_adv_value * base_mask. "
+                    "Use value=0 to zero OPD on success; use value>0 for positive self-imitation-style bonus."
+                ),
+            )
+            parser.add_argument(
+                "--success-self-imitation-adv-value",
+                type=float,
+                default=0.0,
+                help=(
+                    "Per-token magnitude used when --self-imitation-adv-on-success is enabled. "
+                    "Successful samples apply reverse_kl_for_penalty = -value * base_mask."
+                ),
+            )
+            parser.add_argument(
+                "--self-sft-on-success",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                dest="self_sft_on_success",
+                help=(
+                    "Add an auxiliary self-SFT loss on successful samples (outcome/raw reward == 1) "
+                    "using sampled student tokens."
+                ),
+            )
+            parser.add_argument(
+                "--success-self-sft-weight",
+                type=float,
+                default=1.0,
+                help="Weight for auxiliary self-SFT loss on successful samples.",
+            )
+            parser.add_argument(
+                "--self-sft-success-tool-only",
+                action=argparse.BooleanOptionalAction,
+                default=False,
+                dest="self_sft_success_tool_only",
+                help=(
+                    "If set, self-SFT on successful samples only uses tool-calling tokens "
+                    "(intersection of success mask, loss mask, and opd_tool_call_masks)."
+                ),
             )
             return parser
 
@@ -1278,6 +1574,80 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "The function should have the signature `def convert_samples_to_train_data(args, samples) -> dict`."
                 ),
             )
+            parser.add_argument(
+                "--search-r1-outcome-reward-coef",
+                type=float,
+                default=1.0,
+                help=(
+                    "Scaling coefficient for Search-R1 outcome-based task reward (EM). "
+                    "Set to 0.0 to disable outcome reward when using OPD."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-format-score",
+                type=float,
+                default=0.2,
+                help=(
+                    "Format reward score for Search-R1 style tasks. "
+                    "Controls the additional reward given for well-formatted answers "
+                    "(e.g., correct <answer> tags or search reasoning). "
+                    "Set to 0.0 to disable format-based reward while keeping outcome reward."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-success-tool-bonus-per-turn",
+                type=float,
+                default=0.0,
+                help=(
+                    "Small additional bonus per tool turn, only when Search-R1 outcome reward is 1.0. "
+                    "Use with --search-r1-success-tool-bonus-cap to avoid over-encouraging long trajectories."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-success-tool-bonus-cap",
+                type=int,
+                default=3,
+                help=(
+                    "Maximum number of tool turns counted in success-only tool bonus. "
+                    "Set <=0 to disable cap."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-reward-div-by-tool-calls",
+                action="store_true",
+                default=False,
+                help=(
+                    "If set, scale Search-R1 reward by 1 / max(1, num_tool_calls). "
+                    "Encourages trajectories with fewer tool calls to have higher effective reward."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-zero-advantage-return-zero",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help=(
+                    "If True (default), zero_advantage samples get reward 0.0. "
+                    "Use --no-search-r1-zero-advantage-return-zero to compute reward normally for them."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-normalize-combined-reward",
+                action="store_true",
+                default=True,
+                help=(
+                    "If set, normalize combined_reward (outcome + format) per batch with z-score "
+                    "(mean 0, std 1) in Search-R1 OPD post_process_rewards. Helps stabilize training."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-max-turns",
+                type=int,
+                default=None,
+                help=(
+                    "Max tool-calling turns for Search-R1 style rollouts (e.g. generate_with_search_qwen3). "
+                    "If unset, the generator's built-in default (SEARCH_R1_CONFIGS['max_turns']) is used."
+                ),
+            )
             return parser
 
         def add_rollout_buffer_arguments(parser):
@@ -1311,6 +1681,21 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default="qwen",
                 choices=["qwen", "qwen3", "distill_qwen"],
                 help="Loss mask type",
+            )
+            parser.add_argument(
+                "--sft-print-chat-template-text",
+                action="store_true",
+                default=False,
+                help=(
+                    "Print the chat-template-rendered text and decoded training text for the first SFT sample. "
+                    "Useful for debugging mask / prompt alignment."
+                ),
+            )
+            parser.add_argument(
+                "--sft-print-chat-template-max-chars",
+                type=int,
+                default=4000,
+                help="Max number of characters to print when --sft-print-chat-template-text is enabled.",
             )
             parser.add_argument(
                 "--data-pad-size-multiplier",
@@ -1603,6 +1988,9 @@ def slime_validate_args(args):
                 "please make sure it is a valid megatron checkpoint directory."
             )
 
+    if args.self_imitation_adv_on_success and args.self_sft_on_success:
+        raise ValueError("--self-imitation-adv-on-success and --self-sft-on-success cannot both be enabled.")
+
     # Validate on-policy distillation (OPD) arguments
     if args.use_opd:
         if args.opd_type is None:
@@ -1630,6 +2018,20 @@ def slime_validate_args(args):
                     "--opd-teacher-load should not be set when --opd-type=sglang. "
                     "In sglang mode, teacher log-probs are obtained from external server during rollout."
                 )
+
+        if not (0.0 <= args.opd_tool_kl_alpha <= 1.0):
+            raise ValueError("--opd-tool-kl-alpha must be in [0, 1].")
+        if not (0.0 <= args.opd_split_alpha_top_p <= 1.0):
+            raise ValueError("--opd-split-alpha-top-p must be in [0, 1].")
+        if getattr(args, "opd_use_answer_kl", False):
+            if not (0.0 <= args.opd_answer_kl_alpha <= 1.0):
+                raise ValueError("--opd-answer-kl-alpha must be in [0, 1] when --opd-use-answer-kl is set.")
+            if args.opd_tool_kl_alpha + args.opd_answer_kl_alpha > 1.0:
+                raise ValueError(
+                    "When --opd-use-answer-kl is set, --opd-tool-kl-alpha + --opd-answer-kl-alpha must be <= 1."
+                )
+        if args.opd_mode not in {"naive", "split_alpha"}:
+            raise ValueError("--opd-mode must be one of: naive, split_alpha.")
     else:
         # If OPD is not enabled, opd_teacher_load should not be set
         if args.opd_teacher_load is not None:

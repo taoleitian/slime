@@ -22,6 +22,32 @@ from .cp_utils import get_sum_of_sample_mean, slice_with_cp
 logger = logging.getLogger(__name__)
 
 
+def _binary_auroc(labels: list[int], scores: list[float]) -> float | None:
+    """Compute AUROC from binary labels and continuous scores using rank-sum."""
+    if len(labels) != len(scores) or len(labels) == 0:
+        return None
+    n_pos = sum(labels)
+    n_neg = len(labels) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return None
+
+    pairs = sorted(zip(scores, labels), key=lambda x: x[0])
+    rank_sum_pos = 0.0
+    i = 0
+    n = len(pairs)
+    while i < n:
+        j = i + 1
+        while j < n and pairs[j][0] == pairs[i][0]:
+            j += 1
+        # Average rank for ties, rank is 1-based.
+        avg_rank = (i + 1 + j) / 2.0
+        pos_in_group = sum(lbl for _, lbl in pairs[i:j])
+        rank_sum_pos += avg_rank * pos_in_group
+        i = j
+
+    return (rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -106,13 +132,25 @@ def get_batch(
 
     # loss masks
     loss_masks = []
-    for loss_mask, total_length, response_length in zip(
-        batch["loss_masks"],
-        batch["total_lengths"],
-        batch["response_lengths"],
-        strict=True,
+    for i, (loss_mask, total_length, response_length) in enumerate(
+        zip(batch["loss_masks"], batch["total_lengths"], batch["response_lengths"], strict=True)
     ):
         prompt_length = total_length - response_length
+        if prompt_length <= 0:
+            raise RuntimeError(
+                "Invalid sample for loss-mask alignment: prompt_length must be > 0. "
+                f"Got sample_idx={i}, total_length={total_length}, "
+                f"response_length={response_length}, loss_mask_len={loss_mask.size(0)}. "
+                "Often caused by gen_token_length==0 in MultiTurnLossMaskGenerator (chat template ignores "
+                "add_generation_prompt). See slime.utils.mask_utils fallback calibration."
+            )
+        if loss_mask.size(0) != response_length:
+            raise RuntimeError(
+                "Invalid sample for loss-mask alignment: loss_mask length must equal response_length. "
+                f"Got sample_idx={i}, loss_mask_len={loss_mask.size(0)}, response_length={response_length}, "
+                f"total_length={total_length}."
+            )
+
         # Align mask to token stream positions (prompt_length-1 left pad, 1 right pad)
         loss_mask = F.pad(loss_mask, (prompt_length - 1, 1), value=0)
         loss_mask = slice_with_cp(loss_mask, 0, qkv_format, max_seqlen)
@@ -173,9 +211,38 @@ def gather_log_data(
             group=mpu.get_data_parallel_group_gloo(with_context_parallel=True),
         )
 
-        reduced_log_dict = {
-            f"{metric_name}/{key}": sum([d[key] for d in gathered_log_dict]) / dp_size for key in log_dict
-        }
+        reduced_log_dict = {}
+        for key in log_dict:
+            # Keep reward/opd/logps/tool_calls keys as-is (e.g. tool_calls/positive_tool_calling matches
+            # search_r1_rollout_log: tool_calls/browser.search/min).
+            reduced_key = (
+                key
+                if key.startswith(("reward/", "opd/", "logps/", "tool_calls/"))
+                else f"{metric_name}/{key}"
+            )
+            reduced_log_dict[reduced_key] = sum([d[key] for d in gathered_log_dict]) / dp_size
+
+        # Search-R1 tool-call diagnostics:
+        # `tool_calls/positive_tool_calling` is stored as per-sample value
+        # (positive samples carry num_tool_turns, negatives carry 0). Convert it
+        # to "mean tool turns among positive samples" for logging.
+        _tcp = "tool_calls/positive_tool_calling"
+        _tcn = "tool_calls/negative_tool_calling"
+        _tpc = "tool_calls/positive_sample_count"
+        _tnc = "tool_calls/negative_sample_count"
+        if _tcp in reduced_log_dict and _tpc in reduced_log_dict:
+            pos_count = float(reduced_log_dict[_tpc])
+            pos_tool_calling = float(reduced_log_dict[_tcp])
+            reduced_log_dict[_tcp] = pos_tool_calling / pos_count if pos_count > 0 else 0.0
+        if _tcn in reduced_log_dict and _tnc in reduced_log_dict:
+            neg_count = float(reduced_log_dict[_tnc])
+            neg_tool_calling = float(reduced_log_dict[_tcn])
+            reduced_log_dict[_tcn] = neg_tool_calling / neg_count if neg_count > 0 else 0.0
+
+        # Keep sample-count fields as internal denominators only; do not emit to WandB.
+        reduced_log_dict.pop(_tpc, None)
+        reduced_log_dict.pop(_tnc, None)
+
         logger.info(f"{metric_name} {rollout_id}: {reduced_log_dict}")
 
         # Calculate step once to avoid duplication
@@ -377,16 +444,24 @@ def log_rollout_data(
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         max_seq_lens = rollout_data.get("max_seq_lens", None)
+        has_search_r1_pre_norm_all_reward = "search_r1_combined_reward_pre_norm" in rollout_data
 
         for key, val in rollout_data.items():
             if key in [
                 "tokens",
+                "responses",
                 "multimodal_train_inputs",
                 "loss_masks",
+                "opd_tool_call_masks",
+                "opd_answer_masks",
                 "sample_indices",
                 "rollout_routed_experts",
                 "max_seq_lens",
                 "dynamic_global_batch_size",
+                "partition",
+                "teacher_topk_ids",
+                "teacher_topk_logprobs",
+                "teacher_topk_probs",
             ]:
                 continue
             # Upload per sample mean for each rollout value
@@ -417,6 +492,9 @@ def log_rollout_data(
                         val = cp_size * sum_of_sample_mean(val) / len(loss_masks)
                     else:
                         val = torch.cat(val).clone().detach()
+                        # Ensure numeric dtype compatible with mean() (e.g., handle int/bool tensors)
+                        if not val.is_floating_point():
+                            val = val.float()
                         val = val.mean() * cp_size
                 else:
                     val = sum(val) / len(val)
@@ -424,7 +502,38 @@ def log_rollout_data(
                 val = val.float().mean()
             else:
                 raise ValueError(f"Unsupported type: {type(val)} for key: {key}")
-            log_dict[key] = val.item() if isinstance(val, torch.Tensor) else val
+            metric_val = val.item() if isinstance(val, torch.Tensor) else val
+            if key in [
+                "rewards",
+                "raw_reward",
+                "task_rewards",
+                "combined_rewards",
+                "opd_reverse_kl",
+                "opd_adv_main_to_kl_ratio",
+                "search_r1_raw_reward",
+                "search_r1_combined_reward_pre_norm",
+                "format_reward",
+                "search_r1_success_tool_bonus",
+            ]:
+                metric_name_map = {
+                    # Historically `raw_reward` tracks training-side selected reward_key value.
+                    # Keep legacy mapping for non-Search-R1 runs.
+                    "raw_reward": "all_reward",
+                    # Search-R1 explicit EM-only reward from sample.metadata.
+                    "search_r1_raw_reward": "outcome_reward",
+                    # Search-R1 pre-normalization combined reward (outcome + format)
+                    # is the preferred source for all_reward when available.
+                    "search_r1_combined_reward_pre_norm": "all_reward",
+                    "search_r1_success_tool_bonus": "success_tool_bonus",
+                }
+                if key == "raw_reward" and has_search_r1_pre_norm_all_reward:
+                    # Avoid double-writing all_reward; keep this as a separate diagnostic.
+                    mapped_key = "raw_reward"
+                else:
+                    mapped_key = metric_name_map.get(key, key)
+                log_dict[f"reward/{mapped_key}"] = metric_val
+            else:
+                log_dict[key] = metric_val
 
         reduced_log_dict = gather_log_data("rollout", args, rollout_id, log_dict)
         if args.ci_test and reduced_log_dict is not None:

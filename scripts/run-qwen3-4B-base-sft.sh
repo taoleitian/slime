@@ -5,16 +5,18 @@ pkill -9 sglang
 sleep 3
 ray stop --force
 pkill -9 ray
-pkill -9 python
 sleep 3
 pkill -9 ray
-pkill -9 python
 
 set -ex
 
 # will prevent ray from buffering stdout/stderr
 export PYTHONBUFFERED=16
-
+MODEL_DIR=${MODEL_DIR:-/data/users/leitian/models}
+SFT_DATA_PATH=${SFT_DATA_PATH:-/root/slime/data/openresearcher_sft_messages_lt30_template_ready_all.jsonl}
+SAVE_DIR=${SAVE_DIR:-$MODEL_DIR/Qwen3-4B_openresearcherchat_sft}
+MEGATRON_LM=${MEGATRON_LM:-/root/Megatron-LM}
+SLIME_DIR=${SLIME_DIR:-/root/slime}
 NVLINK_COUNT=$(nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l)
 if [ "$NVLINK_COUNT" -gt 0 ]; then
     HAS_NVLINK=1
@@ -24,26 +26,29 @@ fi
 echo "HAS_NVLINK: $HAS_NVLINK (detected $NVLINK_COUNT NVLink references)"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-source "${SCRIPT_DIR}/models/qwen3-4B.sh"
+
+source "$SLIME_DIR/scripts/models/qwen3-4B.sh"
 
 CKPT_ARGS=(
-   --hf-checkpoint /root/Qwen3-4B-Base/
-   --ref-load /root/Qwen3-4B-Base_torch_dist
-   --load /root/Qwen3-4B-Base_slime/
-   --save /root/Qwen3-4B-Base_slime/
-   --save-interval 1000
+   --hf-checkpoint $MODEL_DIR/Qwen3-4B-OpenResearcher-chat
+   --ref-load $MODEL_DIR/Qwen3-4B_torch_dist
+   --load $SAVE_DIR
+   --save $SAVE_DIR
+   --save-interval 10
 )
 
 SFT_ARGS=(
    --rollout-function-path slime.rollout.sft_rollout.generate_rollout
-   --prompt-data /root/openhermes2_5.parquet
+   --prompt-data $SFT_DATA_PATH
    --input-key messages
-   # --apply-chat-template
+   #--apply-chat-template
+   --sft-print-chat-template-text
+   --sft-print-chat-template-max-chars 8000
    --rollout-shuffle
-   --num-epoch 3
+   --num-epoch 5
+   --rollout-max-context-len 32768
    --rollout-batch-size 128
    --global-batch-size 128
-
    --loss-type sft_loss
    --calculate-per-token-loss
    --disable-compute-advantages-and-returns
@@ -64,25 +69,22 @@ PERF_ARGS=(
 
    # --micro-batch-size 1
    --use-dynamic-batch-size
-   --max-tokens-per-gpu 9216
+   --max-tokens-per-gpu 32768
 )
 
 OPTIMIZER_ARGS=(
    --optimizer adam
    --lr 1e-5
-   --lr-decay-style cosine
-   --min-lr 1e-6
-   --lr-warmup-fraction 0.1
    --weight-decay 0.1
    --adam-beta1 0.9
    --adam-beta2 0.95
 )
 
 WANDB_ARGS=(
-   # --use-wandb
-   # --wandb-project slime-dev
-   # --wandb-group qwen3-4B-base-sft
-   # --wandb-key ${WANDB_KEY}
+   --use-wandb
+   --wandb-project slime-dev
+   --wandb-group qwen3-4B-base-sft
+   --wandb-key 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
 )
 
 MISC_ARGS=(

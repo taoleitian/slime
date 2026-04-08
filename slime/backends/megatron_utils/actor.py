@@ -4,6 +4,7 @@ import random
 import socket
 from argparse import Namespace
 from contextlib import nullcontext
+from typing import Any
 
 import ray
 import torch
@@ -42,6 +43,114 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def _find_tag_spans(text: str, open_tag: str, close_tag: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    if not text:
+        return spans
+    search_pos = 0
+    while True:
+        start = text.find(open_tag, search_pos)
+        if start == -1:
+            break
+        end = text.find(close_tag, start)
+        if end == -1:
+            break
+        spans.append((start, end + len(close_tag)))
+        search_pos = end + len(close_tag)
+    return spans
+
+
+def _build_span_mask_from_response(
+    response_text: str,
+    response_token_ids: list[int],
+    tokenizer: Any,
+    *,
+    open_tag: str,
+    close_tag: str,
+) -> list[float]:
+    """Build response-token mask for generic <open>...</close> spans (inclusive tags)."""
+    n = len(response_token_ids)
+    if n == 0:
+        return []
+
+    spans = _find_tag_spans(response_text if isinstance(response_text, str) else str(response_text), open_tag, close_tag)
+    if not spans:
+        return [0.0] * n
+
+    try:
+        enc = tokenizer(
+            response_text,
+            add_special_tokens=False,
+            return_offsets_mapping=True,
+        )
+        ids = enc.get("input_ids", [])
+        offsets = enc.get("offset_mapping", [])
+        if len(ids) == n and ids == response_token_ids and len(offsets) == n:
+            mask: list[float] = []
+            for start_char, end_char in offsets:
+                in_tool = any(not (end_char <= s or start_char >= e) for s, e in spans)
+                mask.append(1.0 if in_tool else 0.0)
+            return mask
+    except Exception:
+        pass
+
+    # Fallback: exact token-position boundaries using tokenized open/close tags.
+    # This keeps mask alignment with the exact tokens used in KL computation.
+    open_ids = tokenizer(open_tag, add_special_tokens=False)["input_ids"]
+    close_ids = tokenizer(close_tag, add_special_tokens=False)["input_ids"]
+    mask = [0.0] * n
+    if not open_ids or not close_ids:
+        return mask
+    i = 0
+    while i <= n - len(open_ids):
+        if response_token_ids[i : i + len(open_ids)] == open_ids:
+            j = i + len(open_ids)
+            close_pos = -1
+            while j <= n - len(close_ids):
+                if response_token_ids[j : j + len(close_ids)] == close_ids:
+                    close_pos = j
+                    break
+                j += 1
+            if close_pos == -1:
+                break
+            for k in range(i, close_pos + len(close_ids)):
+                mask[k] = 1.0
+            i = close_pos + len(close_ids)
+            continue
+        i += 1
+    return mask
+
+
+def _build_tool_call_mask_from_response(
+    response_text: str,
+    response_token_ids: list[int],
+    tokenizer: Any,
+) -> list[float]:
+    """Build response-token mask for <tool_call>...</tool_call> spans (inclusive tags)."""
+    return _build_span_mask_from_response(
+        response_text=response_text,
+        response_token_ids=response_token_ids,
+        tokenizer=tokenizer,
+        open_tag="<tool_call>",
+        close_tag="</tool_call>",
+    )
+
+
+def _build_answer_mask_from_response(
+    response_text: str,
+    response_token_ids: list[int],
+    tokenizer: Any,
+) -> list[float]:
+    """Build response-token mask for <answer>...</answer> spans (inclusive tags)."""
+    return _build_span_mask_from_response(
+        response_text=response_text,
+        response_token_ids=response_token_ids,
+        tokenizer=tokenizer,
+        open_tag="<answer>",
+        close_tag="</answer>",
+    )
+
+
 class MegatronTrainRayActor(TrainRayActor):
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -75,7 +184,15 @@ class MegatronTrainRayActor(TrainRayActor):
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
-            if (x := args.train_memory_margin_bytes) > 0:
+            alloc_conf = os.environ.get("PYTORCH_ALLOC_CONF", "") + "," + os.environ.get(
+                "PYTORCH_CUDA_ALLOC_CONF", ""
+            )
+            if "expandable_segments" in alloc_conf:
+                logger.warning(
+                    "Skip torch_memory_saver.memory_margin_bytes because expandable_segments is enabled "
+                    "(TorchMemorySaver does not support it yet)."
+                )
+            elif (x := args.train_memory_margin_bytes) > 0:
                 logger.info(f"Set torch_memory_saver.memory_margin_bytes to {x}")
                 torch_memory_saver.memory_margin_bytes = x
 
@@ -218,32 +335,88 @@ class MegatronTrainRayActor(TrainRayActor):
 
             rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
 
-        for key in ["rollout_log_probs", "teacher_log_probs"]:
+        if "responses" in rollout_data:
+            rollout_data["opd_tool_call_masks"] = []
+            if getattr(self.args, "opd_use_answer_kl", False):
+                rollout_data["opd_answer_masks"] = []
+            for i, (tokens, total_length, response_length, response_text) in enumerate(
+                zip(
+                    rollout_data["tokens"],
+                    rollout_data["total_lengths"],
+                    rollout_data["response_lengths"],
+                    rollout_data["responses"],
+                    strict=False,
+                )
+            ):
+                response_token_ids = tokens[-response_length:].tolist() if response_length > 0 else []
+                full_mask = _build_tool_call_mask_from_response(response_text, response_token_ids, self.tokenizer)
+                sliced_mask = slice_log_prob_with_cp(
+                    full_mask,
+                    total_length,
+                    response_length,
+                    self.args.qkv_format,
+                    rollout_data["max_seq_lens"][i] if self.args.qkv_format == "bshd" else None,
+                )
+                rollout_data["opd_tool_call_masks"].append(
+                    torch.tensor(sliced_mask, device=torch.cuda.current_device(), dtype=torch.float32)
+                )
+                if getattr(self.args, "opd_use_answer_kl", False):
+                    full_answer_mask = _build_answer_mask_from_response(
+                        response_text, response_token_ids, self.tokenizer
+                    )
+                    sliced_answer_mask = slice_log_prob_with_cp(
+                        full_answer_mask,
+                        total_length,
+                        response_length,
+                        self.args.qkv_format,
+                        rollout_data["max_seq_lens"][i] if self.args.qkv_format == "bshd" else None,
+                    )
+                    rollout_data["opd_answer_masks"].append(
+                        torch.tensor(sliced_answer_mask, device=torch.cuda.current_device(), dtype=torch.float32)
+                    )
+
+        for key in ["rollout_log_probs", "teacher_log_probs", "teacher_topk_ids", "teacher_topk_logprobs", "teacher_topk_probs"]:
             if key not in rollout_data:
                 continue
-            rollout_data[key] = [
-                torch.tensor(
-                    (
+            target_dtype = torch.long if key == "teacher_topk_ids" else torch.float32
+            processed_values = []
+            for i, (log_prob, total_length, response_length) in enumerate(
+                zip(
+                    rollout_data[key],
+                    rollout_data["total_lengths"],
+                    rollout_data["response_lengths"],
+                    strict=False,
+                )
+            ):
+                if log_prob is None:
+                    # Some zero-length responses have no response-aligned fields from rollout.
+                    if response_length == 0:
+                        log_prob = []
+                    else:
+                        raise ValueError(
+                            f"`{key}` at index {i} is None while response_length={response_length}. "
+                            "Response-aligned fields must be present for non-empty responses."
+                        )
+
+                if len(log_prob) != response_length:
+                    raise ValueError(
+                        f"`{key}` length mismatch at index {i}: got {len(log_prob)}, expected {response_length}."
+                    )
+
+                processed_values.append(
+                    torch.tensor(
                         slice_log_prob_with_cp(
                             log_prob,
                             total_length,
                             response_length,
                             self.args.qkv_format,
                             rollout_data["max_seq_lens"][i] if self.args.qkv_format == "bshd" else None,
-                        )
-                    ),
-                    device=torch.cuda.current_device(),
-                    dtype=torch.float32,
-                )
-                for i, (log_prob, total_length, response_length) in enumerate(
-                    zip(
-                        rollout_data[key],
-                        rollout_data["total_lengths"],
-                        rollout_data["response_lengths"],
-                        strict=False,
+                        ),
+                        device=torch.cuda.current_device(),
+                        dtype=target_dtype,
                     )
                 )
-            ]
+            rollout_data[key] = processed_values
         if "rollout_routed_experts" in rollout_data:
             rollout_data["rollout_routed_experts"] = [
                 torch.from_numpy(r) for r in rollout_data["rollout_routed_experts"]

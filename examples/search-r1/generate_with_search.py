@@ -2,6 +2,8 @@
 # This is a unified version supporting both local search and Google search, with optional log probability collection
 
 import asyncio
+import json
+import os
 import re
 
 from qa_em_format import compute_score_em
@@ -13,15 +15,16 @@ from slime.utils.types import Sample
 # Configuration for Search-R1
 SEARCH_R1_CONFIGS = {
     # ============== General Configuration ==============
-    "max_turns": 2,
+    "max_turns": 15,
     "topk": 3,
     "search_concurrency": 256,
     # ============== Search Backend Selection ==============
     "search_backend": "local",  # Options: "local" or "google"
     # ============== Local Search Configuration ==============
     # (Only used when search_backend="local")
+    # Override search_url via the RETRIEVAL_URL environment variable.
     "local": {
-        "search_url": "http://127.0.0.1:8000/retrieve",  # URL of your local retrieval server
+        "search_url": os.environ.get("RETRIEVAL_URL", "http://127.0.0.1:8000/"),
         "proxy": None,  # Set to your proxy if needed
     },
     # ============== Google Search Configuration ==============
@@ -149,18 +152,61 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
 
     url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
-    # Handle partial rollout samples: continue generation from existing response
-    prompt_text = sample.prompt
+    # Render prompt from messages when possible so rollout/logging stores natural
+    # chat-template text instead of raw JSON strings.
+    original_prompt = sample.prompt
+
+    prompt_messages = None
+    if isinstance(sample.prompt, list):
+        prompt_messages = sample.prompt
+    elif isinstance(sample.prompt, str):
+        s = sample.prompt.strip()
+        if s.startswith("{") or s.startswith("["):
+            try:
+                loaded = json.loads(s)
+                if isinstance(loaded, dict) and isinstance(loaded.get("messages"), list):
+                    prompt_messages = loaded["messages"]
+                elif isinstance(loaded, list):
+                    prompt_messages = loaded
+            except json.JSONDecodeError:
+                prompt_messages = None
+
+    if isinstance(prompt_messages, list):
+        prompt_text = state.tokenizer.apply_chat_template(
+            prompt_messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    else:
+        prompt_text = sample.prompt if isinstance(sample.prompt, str) else str(sample.prompt)
+
     prompt_tokens_ids = state.tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
     response = ""
     response_token_ids = []
     loss_mask = []
     rollout_log_probs = [] if SEARCH_R1_CONFIGS["return_logprob"] else None
 
+    num_search_turns = 0
+    forced_truncate = False
+    output = None
     for _turn_idx in range(SEARCH_R1_CONFIGS["max_turns"]):
+        # Enforce model max context length to avoid 400 errors from the backend.
+        max_context_len = int(os.getenv("MODEL_MAX_CONTEXT_LEN", "40960"))
+        context_len = len(prompt_tokens_ids) + len(response_token_ids)
+        available_new_tokens = max_context_len - context_len
+        if available_new_tokens <= 0:
+            forced_truncate = True
+            break
+
+        current_sampling_params = sampling_params.copy()
+        current_sampling_params["max_new_tokens"] = min(
+            current_sampling_params.get("max_new_tokens", available_new_tokens),
+            available_new_tokens,
+        )
+
         payload = {
             "text": prompt_text + response,
-            "sampling_params": sampling_params,
+            "sampling_params": current_sampling_params,
         }
         # Add log probability collection if enabled
         if SEARCH_R1_CONFIGS["return_logprob"]:
@@ -207,6 +253,8 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
             break
 
         next_obs, done = await execute_predictions(cur_response)
+        if not done:
+            num_search_turns += 1
         if done:
             break
 
@@ -225,42 +273,63 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
                 rollout_log_probs
             ), f"Token/logp length mismatch: {len(response_token_ids)} tokens vs {len(rollout_log_probs)} logps"
 
-    # Store statistics for wandb logging
     sample.tokens = prompt_tokens_ids + response_token_ids
     sample.response_length = len(response_token_ids)
     sample.response = response
     sample.loss_mask = loss_mask
     sample.prompt = prompt_text
+    sample.metadata["original_prompt"] = original_prompt
+    sample.metadata["rendered_prompt"] = prompt_text
+    sample.metadata["num_search_turns"] = num_search_turns
+    sample.metadata["exceeded_search_step_limit"] = num_search_turns >= SEARCH_R1_CONFIGS["max_turns"]
 
     # Store log probs if enabled
     if SEARCH_R1_CONFIGS["return_logprob"]:
         sample.rollout_log_probs = rollout_log_probs if rollout_log_probs else None
 
-    match output["meta_info"]["finish_reason"]["type"]:
-        case "length":
-            sample.status = Sample.Status.TRUNCATED
-        case "abort":
-            sample.status = Sample.Status.ABORTED
-        case "stop":
-            sample.status = Sample.Status.COMPLETED
+    if forced_truncate:
+        sample.status = Sample.Status.TRUNCATED
+    else:
+        match output["meta_info"]["finish_reason"]["type"]:
+            case "length":
+                sample.status = Sample.Status.TRUNCATED
+            case "abort":
+                sample.status = Sample.Status.ABORTED
+            case "stop":
+                sample.status = Sample.Status.COMPLETED
 
     return sample
 
 
 async def reward_func(args, sample, **kwargs):
-    """The reward function for retrieval-based question answering.
+    """Reward function for retrieval-based question answering (Search-R1 tags).
 
-    Args:
-        args: the arguments
-        sample: the sample to evaluate
+    Decomposes reward into:
+      - outcome_reward: 1.0 for correct EM, 0.0 otherwise
+      - format_reward: 1.0 for valid reasoning/answer format, 0.0 otherwise
+    Final reward:
+        outcome_reward + search_r1_format_score * format_reward
+    (outcome_coef scaling is applied in rollout.py)
     """
     if not isinstance(sample, Sample):
         raise TypeError("Sample must be an instance of Sample class.")
 
-    score = compute_score_em(
-        solution_str=sample.prompt + sample.response,
-        ground_truth=sample.label["ground_truth"],
-        format_score=SEARCH_R1_CONFIGS["format_score"],
-    )
+    solution_str = sample.prompt + sample.response
+    ground_truth = sample.label["ground_truth"]
 
-    return score
+    # Use the original EM scorer once to get a combined score and infer EM correctness.
+    # compute_score_em returns 1.0 for correct EM, and < 1.0 otherwise under default config.
+    em_full_score = compute_score_em(
+        solution_str=solution_str,
+        ground_truth=ground_truth,
+    )
+    outcome_reward = 1.0 if em_full_score >= 1.0 else 0.0
+
+    # Heuristic format signal: any non-zero score from compute_score_em is considered
+    # as "has reasonable Search-R1-style format / retrieval".
+    format_reward = 1.0 if em_full_score > 0.0 and outcome_reward == 0.0 else 0.0
+
+    format_score = getattr(args, "search_r1_format_score", SEARCH_R1_CONFIGS["format_score"])
+
+    total_reward = outcome_reward + format_score * format_reward
+    return total_reward

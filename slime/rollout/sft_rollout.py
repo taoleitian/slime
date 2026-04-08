@@ -1,5 +1,6 @@
 import logging
 
+from slime.utils.chat_message_normalize import normalize_messages_for_string_chat_template
 from slime.utils.mask_utils import MultiTurnLossMaskGenerator
 from slime.utils.processing_utils import load_processor, load_tokenizer
 
@@ -45,6 +46,13 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
         (sample,) = sample
         messages = sample.prompt
         tools = sample.metadata.get("tools", None)
+        if not isinstance(messages, list):
+            raise ValueError(
+                "sft_rollout expects sample.prompt to be a list of chat messages, "
+                f"but got {type(messages).__name__}. "
+                "Do not enable dataset-level --apply-chat-template when using sft_rollout; "
+                "provide raw `messages` in prompt data instead."
+            )
 
         token_ids, loss_mask = MASK_GENERATOR.get_loss_mask(messages, tools=tools)
 
@@ -53,12 +61,41 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
         sample.tokens = token_ids
         sample.response_length = response_length
         sample.reward = 0
-        sample.loss_mask = loss_mask[-response_length:]
+        # NOTE: -0 == 0 in Python slicing; for zero-length response we must keep an empty loss mask.
+        sample.loss_mask = loss_mask[-response_length:] if response_length > 0 else []
 
         if i == 0 and not SAMPLE_PRINTED:
             logger.info(
                 f"sft_rollout::generate_rollout example data: {sample=} (raw){messages=} (raw){token_ids=} (raw){loss_mask=} {response_length=}"
             )
+            if args.sft_print_chat_template_text:
+                max_chars = max(int(args.sft_print_chat_template_max_chars), 200)
+                rendered = None
+                if isinstance(messages, list):
+                    try:
+                        rendered = TOKENIZER.apply_chat_template(
+                            normalize_messages_for_string_chat_template(messages),
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            tools=tools,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        rendered = f"<apply_chat_template failed: {e}>"
+                else:
+                    rendered = str(messages)
+
+                train_text = TOKENIZER.decode(
+                    token_ids,
+                    skip_special_tokens=False,
+                    clean_up_tokenization_spaces=False,
+                )
+                if len(rendered) > max_chars:
+                    rendered = rendered[:max_chars] + f"... <truncated {len(rendered) - max_chars} chars>"
+                if len(train_text) > max_chars:
+                    train_text = train_text[:max_chars] + f"... <truncated {len(train_text) - max_chars} chars>"
+
+                logger.info("sft_rollout::chat_template_text(first sample):\n%s", rendered)
+                logger.info("sft_rollout::train_text_from_token_ids(first sample):\n%s", train_text)
             SAMPLE_PRINTED = True
 
     return samples

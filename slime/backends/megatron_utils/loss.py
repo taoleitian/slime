@@ -3,6 +3,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from megatron.core import mpu
 from torch.utils.checkpoint import checkpoint
 
@@ -22,6 +23,194 @@ from slime.utils.ppo_utils import (
 from slime.utils.types import RolloutBatch
 
 from .cp_utils import all_gather_with_cp, get_logits_and_tokens_offset_with_cp, get_sum_of_sample_mean
+
+
+def _is_primary_debug_rank() -> bool:
+    """Only print verbose OPD debug logs once in distributed runs."""
+    try:
+        return (
+            mpu.get_tensor_model_parallel_rank() == 0
+            and mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+            and mpu.is_pipeline_last_stage()
+        )
+    except Exception:
+        return True
+
+
+def _select_top_p_group_reverse_kl(group_vals: torch.Tensor, *, args: Namespace) -> torch.Tensor:
+    """Select top-p reverse-KL tokens within one group (tool/non-tool/answer)."""
+    if group_vals.numel() == 0:
+        return group_vals
+
+    top_p = float(getattr(args, "opd_split_alpha_top_p", 1.0))
+    if top_p >= 1.0:
+        return group_vals
+
+    n = group_vals.numel()
+    k = max(int(top_p * n), 1)
+    k = min(k, n)
+    topk_vals, _ = torch.topk(group_vals, k, largest=True)
+    return topk_vals
+
+
+
+
+def _aggregate_non_tool_reverse_kl(
+    non_tool_vals: torch.Tensor,
+) -> torch.Tensor:
+    """Aggregate reverse KL over non-tool-calling tokens using masked mean."""
+    if non_tool_vals.numel() == 0:
+        return torch.zeros((), device=non_tool_vals.device, dtype=non_tool_vals.dtype)
+    return non_tool_vals.mean()
+
+
+def _compute_opd_loss_assistant_only(
+    args: Namespace,
+    batch: RolloutBatch,
+    student_log_probs: list[torch.Tensor],
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    teacher_log_probs = batch.get("teacher_log_probs")
+    if teacher_log_probs is None:
+        return None
+
+    loss_masks = batch.get("loss_masks")
+    if loss_masks is None:
+        return None
+
+    opd_mode = str(getattr(args, "opd_mode", "naive"))
+    tool_call_masks = batch.get("opd_tool_call_masks")
+    answer_masks = batch.get("opd_answer_masks") if getattr(args, "opd_use_answer_kl", False) else None
+    alpha = float(getattr(args, "opd_tool_kl_alpha", 0.5))
+    answer_alpha = float(getattr(args, "opd_answer_kl_alpha", 0.0))
+
+    reverse_kl_for_penalty_list = []
+    assistant_token_count = student_log_probs[0].new_zeros(())
+    for i, student_log_prob in enumerate(student_log_probs):
+        teacher_log_prob = teacher_log_probs[i].to(device=student_log_prob.device, dtype=student_log_prob.dtype)
+        reverse_kl = student_log_prob - teacher_log_prob
+        base_mask = loss_masks[i].to(device=reverse_kl.device).float()
+        assistant_mask = base_mask > 0
+        assistant_token_count = assistant_token_count + assistant_mask.float().sum()
+
+        if opd_mode == "split_alpha":
+            if tool_call_masks is not None:
+                raw_tool_mask = tool_call_masks[i].to(device=reverse_kl.device).bool()
+                if raw_tool_mask.shape != assistant_mask.shape:
+                    min_len = min(raw_tool_mask.numel(), assistant_mask.numel())
+                    tool_mask = torch.zeros_like(assistant_mask)
+                    if min_len > 0:
+                        tool_mask[:min_len] = raw_tool_mask[:min_len]
+                else:
+                    tool_mask = raw_tool_mask
+            else:
+                tool_mask = torch.zeros_like(assistant_mask)
+
+            tool_mask = tool_mask & assistant_mask
+            use_answer_kl = getattr(args, "opd_use_answer_kl", False) and answer_masks is not None
+            if use_answer_kl:
+                raw_answer_mask = answer_masks[i].to(device=reverse_kl.device).bool()
+                if raw_answer_mask.shape != assistant_mask.shape:
+                    min_len = min(raw_answer_mask.numel(), assistant_mask.numel())
+                    aligned_answer_mask = torch.zeros_like(assistant_mask)
+                    if min_len > 0:
+                        aligned_answer_mask[:min_len] = raw_answer_mask[:min_len]
+                else:
+                    aligned_answer_mask = raw_answer_mask
+                answer_mask = aligned_answer_mask & assistant_mask & (~tool_mask)
+                non_tool_mask = assistant_mask & (~tool_mask) & (~answer_mask)
+            else:
+                answer_mask = torch.zeros_like(assistant_mask)
+                non_tool_mask = assistant_mask & (~tool_mask)
+            tool_vals = _select_top_p_group_reverse_kl(reverse_kl[tool_mask], args=args)
+            answer_vals = reverse_kl[answer_mask]
+            non_tool_vals = _select_top_p_group_reverse_kl(reverse_kl[non_tool_mask], args=args)
+            has_tool = tool_vals.numel() > 0
+            has_answer = use_answer_kl and answer_vals.numel() > 0
+            has_non_tool = non_tool_vals.numel() > 0
+
+            weighted_terms = []
+            weight_sum = 0.0
+            if has_tool and alpha > 0.0:
+                weighted_terms.append(alpha * tool_vals.mean())
+                weight_sum += alpha
+            if has_answer and answer_alpha > 0.0:
+                weighted_terms.append(answer_alpha * answer_vals.mean())
+                weight_sum += answer_alpha
+            residual_alpha = max(0.0, 1.0 - alpha - answer_alpha)
+            if has_non_tool and residual_alpha > 0.0:
+                non_tool_agg = _aggregate_non_tool_reverse_kl(non_tool_vals)
+                weighted_terms.append(residual_alpha * non_tool_agg)
+                weight_sum += residual_alpha
+
+            if weighted_terms and weight_sum > 0.0:
+                split_alpha_sample_loss = sum(weighted_terms) / weight_sum
+            elif has_non_tool:
+                split_alpha_sample_loss = _aggregate_non_tool_reverse_kl(non_tool_vals)
+            elif has_answer:
+                split_alpha_sample_loss = answer_vals.mean()
+            elif has_tool:
+                split_alpha_sample_loss = tool_vals.mean()
+            else:
+                split_alpha_sample_loss = torch.zeros((), device=reverse_kl.device, dtype=reverse_kl.dtype)
+
+            reverse_kl_for_penalty = split_alpha_sample_loss * base_mask
+        else:
+            reverse_kl_for_penalty = reverse_kl
+
+        reverse_kl_for_penalty_list.append(reverse_kl_for_penalty)
+
+    opd_reverse_kl = torch.cat(reverse_kl_for_penalty_list, dim=0)
+    opd_loss_assistant_only = float(args.opd_kl_coef) * sum_of_sample_mean(opd_reverse_kl)
+    return opd_loss_assistant_only, assistant_token_count.detach()
+
+
+def _extract_success_mask_from_rollout_data(rollout_data: RolloutBatch, num_samples: int) -> list[bool]:
+    """Return per-local-sample success mask from outcome/raw reward signals."""
+    if num_samples == 0:
+        return []
+
+    # Prefer explicit mask from rollout (e.g. Search-R1 `reward_func` where outcome==1 marks success_mask True).
+    sm = rollout_data.get("success_mask")
+    if isinstance(sm, list) and len(sm) > 0:
+        if len(sm) == num_samples:
+            return [bool(x) for x in sm]
+        partition = rollout_data.get("partition")
+        if isinstance(partition, list) and len(partition) == num_samples:
+            return [bool(sm[j]) for j in partition if j < len(sm)]
+
+    reward_candidates = (
+        rollout_data.get("outcome_reward"),
+        rollout_data.get("outcome_rewards"),
+        rollout_data.get("raw_reward"),
+    )
+    reward_list = next((x for x in reward_candidates if isinstance(x, list) and len(x) > 0), None)
+    if reward_list is None:
+        return [False] * num_samples
+
+    # raw_reward may be global (unsplit) while local tensors are DP-partitioned.
+    if len(reward_list) != num_samples:
+        partition = rollout_data.get("partition")
+        if isinstance(partition, list) and len(partition) == num_samples:
+            reward_list = [reward_list[idx] for idx in partition]
+        else:
+            return [False] * num_samples
+
+    def _to_scalar(v):
+        if isinstance(v, torch.Tensor):
+            if v.numel() == 0:
+                return None
+            return float(v.flatten()[0].item())
+        if isinstance(v, dict):
+            for k in ("outcome_reward", "raw_reward", "reward", "value", "score"):
+                if k in v and isinstance(v[k], (int, float)):
+                    return float(v[k])
+            return None
+        if isinstance(v, (int, float)):
+            return float(v)
+        return None
+
+    return [(_to_scalar(v) == 1.0) for v in reward_list]
 
 
 def get_responses(
@@ -162,7 +351,8 @@ def get_log_probs_and_entropy(
         )
 
         log_probs_list.append(log_prob.squeeze(-1))
-        entropy_list.append(entropy)
+        if with_entropy:
+            entropy_list.append(entropy)
 
     res = {
         "log_probs": log_probs_list,
@@ -170,6 +360,7 @@ def get_log_probs_and_entropy(
     if with_entropy:
         res["entropy"] = entropy_list
     return torch.empty((0,), device=logits.device), res
+
 
 
 def get_values(
@@ -250,14 +441,287 @@ def apply_opd_kl_to_advantages(
     device = student_log_probs[0].device
     teacher_log_probs = [t.to(device=device) for t in teacher_log_probs]
 
+
+    # Keep naive OPD for clean W&B comparison, and compute split-alpha OPD in parallel.
+    opd_mode = str(getattr(args, "opd_mode", "naive"))
+    loss_masks = rollout_data.get("loss_masks")
+    tool_call_masks = rollout_data.get("opd_tool_call_masks")
+    answer_masks = (
+        rollout_data.get("opd_answer_masks") if getattr(args, "opd_use_answer_kl", False) else None
+    )
+    alpha = float(getattr(args, "opd_tool_kl_alpha", 0.5))
+    answer_alpha = float(getattr(args, "opd_answer_kl_alpha", 0.0))
+    split_alpha_top_p = float(getattr(args, "opd_split_alpha_top_p", 1.0))
     reverse_kls = []
+    naive_sample_losses: list[float] = []
+    split_alpha_sample_losses: list[float] = []
+    main_adv_mag_sum = 0.0
+    opd_kl_adv_mag_sum = 0.0
+    mask_count = 0
+    tool_kl_sum = 0.0
+    tool_kl_count = 0
+    non_tool_kl_sum = 0.0
+    non_tool_kl_count = 0
+    # Track both raw and top-aggregated non-tool KL for logging
+    non_tool_top_agg_sum = 0.0
+    non_tool_top_agg_count = 0
+    answer_kl_sum = 0.0
+    answer_kl_count = 0
+    assistant_token_count = 0
+    reverse_kl_mix_weight = 1.0
+    self_imitation_on_success = bool(getattr(args, "self_imitation_adv_on_success", False))
+    success_self_imitation_adv_value = float(getattr(args, "success_self_imitation_adv_value", 0.0))
+    opd_zero_positive_advantage = bool(getattr(args, "opd_zero_positive_advantage", False))
+    opd_outcome_selective_kl = bool(getattr(args, "opd_outcome_selective_kl", False))
+
+    success_mask = _extract_success_mask_from_rollout_data(rollout_data, len(advantages))
+    zeroed_success_samples = 0
+    self_imitated_success_samples = 0
+    positive_reverse_kl_sum = 0.0
+    positive_reverse_kl_count = 0
+    negative_reverse_kl_sum = 0.0
+    negative_reverse_kl_count = 0
+    positive_teacher_logp_sum = 0.0
+    positive_teacher_logp_count = 0
+    negative_teacher_logp_sum = 0.0
+    negative_teacher_logp_count = 0
+    positive_rollout_logp_sum = 0.0
+    positive_rollout_logp_count = 0
+    negative_rollout_logp_sum = 0.0
+    negative_rollout_logp_count = 0
     for i, adv in enumerate(advantages):
         reverse_kl = student_log_probs[i] - teacher_log_probs[i]
-        advantages[i] = adv - args.opd_kl_coef * reverse_kl
-        reverse_kls.append(reverse_kl)
+        naive_reverse_kl_for_penalty = reverse_kl
+
+        if loss_masks is not None:
+            base_mask = loss_masks[i].to(device=device).float()
+        else:
+            base_mask = torch.ones_like(reverse_kl, dtype=torch.float32, device=device)
+
+        # For logging, align naive OPD mean with assistant/loss-mask token scope.
+        naive_sample_loss = (reverse_kl * base_mask).sum() / base_mask.sum().clamp(min=1.0)
+        naive_sample_loss_value = float(naive_sample_loss.item())
+        teacher_sample_logp_mean = (
+            (teacher_log_probs[i].to(device=device, dtype=reverse_kl.dtype) * base_mask).sum()
+            / base_mask.sum().clamp(min=1.0)
+        )
+        teacher_sample_logp_value = float(teacher_sample_logp_mean.item())
+        student_sample_logp_mean = (
+            (student_log_probs[i].to(device=device, dtype=reverse_kl.dtype) * base_mask).sum()
+            / base_mask.sum().clamp(min=1.0)
+        )
+        student_sample_logp_value = float(student_sample_logp_mean.item())
+        if success_mask[i]:
+            positive_reverse_kl_sum += naive_sample_loss_value
+            positive_reverse_kl_count += 1
+            positive_teacher_logp_sum += teacher_sample_logp_value
+            positive_teacher_logp_count += 1
+            positive_rollout_logp_sum += student_sample_logp_value
+            positive_rollout_logp_count += 1
+        else:
+            negative_reverse_kl_sum += naive_sample_loss_value
+            negative_reverse_kl_count += 1
+            negative_teacher_logp_sum += teacher_sample_logp_value
+            negative_teacher_logp_count += 1
+            negative_rollout_logp_sum += student_sample_logp_value
+            negative_rollout_logp_count += 1
+
+        # OPD should only use assistant-generated tokens (exclude user/system prompt tokens).
+        assistant_mask = base_mask > 0
+        if tool_call_masks is not None:
+            raw_tool_mask = tool_call_masks[i].to(device=device).bool()
+            if raw_tool_mask.shape != assistant_mask.shape:
+                min_len = min(raw_tool_mask.numel(), assistant_mask.numel())
+                tool_mask = torch.zeros_like(assistant_mask)
+                if min_len > 0:
+                    tool_mask[:min_len] = raw_tool_mask[:min_len]
+            else:
+                tool_mask = raw_tool_mask
+        else:
+            tool_mask = torch.zeros_like(assistant_mask)
+
+        tool_mask = tool_mask & assistant_mask
+        use_answer_kl = getattr(args, "opd_use_answer_kl", False) and answer_masks is not None
+        if use_answer_kl:
+            raw_answer_mask = answer_masks[i].to(device=device).bool()
+            if raw_answer_mask.shape != assistant_mask.shape:
+                min_len = min(raw_answer_mask.numel(), assistant_mask.numel())
+                aligned_answer_mask = torch.zeros_like(assistant_mask)
+                if min_len > 0:
+                    aligned_answer_mask[:min_len] = raw_answer_mask[:min_len]
+            else:
+                aligned_answer_mask = raw_answer_mask
+            answer_mask = aligned_answer_mask & assistant_mask & (~tool_mask)
+            non_tool_mask = assistant_mask & (~tool_mask) & (~answer_mask)
+        else:
+            aligned_answer_mask = torch.zeros_like(assistant_mask)
+            answer_mask = aligned_answer_mask
+            non_tool_mask = assistant_mask & (~tool_mask)
+
+        raw_tool_vals = reverse_kl[tool_mask]
+        raw_answer_vals = reverse_kl[answer_mask]
+        raw_non_tool_vals = reverse_kl[non_tool_mask]
+
+        tool_vals = _select_top_p_group_reverse_kl(raw_tool_vals, args=args)
+        answer_vals = raw_answer_vals
+        non_tool_vals = _select_top_p_group_reverse_kl(raw_non_tool_vals, args=args)
+        has_tool = tool_vals.numel() > 0
+        has_answer = use_answer_kl and answer_vals.numel() > 0
+        has_non_tool = non_tool_vals.numel() > 0
+
+        # Split-alpha OPD uses assistant tokens only and separates tool/answer/non-tool means.
+        weighted_terms = []
+        weight_sum = 0.0
+        if has_tool and alpha > 0.0:
+            weighted_terms.append(alpha * tool_vals.mean())
+            weight_sum += alpha
+        if has_answer and answer_alpha > 0.0:
+            weighted_terms.append(answer_alpha * answer_vals.mean())
+            weight_sum += answer_alpha
+        residual_alpha = max(0.0, 1.0 - alpha - answer_alpha)
+        if has_non_tool and residual_alpha > 0.0:
+            non_tool_agg = _aggregate_non_tool_reverse_kl(non_tool_vals)
+            weighted_terms.append(residual_alpha * non_tool_agg)
+            weight_sum += residual_alpha
+
+        if weighted_terms and weight_sum > 0.0:
+            split_alpha_sample_loss = sum(weighted_terms) / weight_sum
+        elif has_non_tool:
+            split_alpha_sample_loss = _aggregate_non_tool_reverse_kl(non_tool_vals)
+        elif has_answer:
+            split_alpha_sample_loss = answer_vals.mean()
+        elif has_tool:
+            split_alpha_sample_loss = tool_vals.mean()
+        else:
+            split_alpha_sample_loss = torch.zeros((), device=device, dtype=reverse_kl.dtype)
+
+        # Apply one sample-level OPD penalty back onto assistant tokens only.
+        split_alpha_reverse_kl_for_penalty = split_alpha_sample_loss * base_mask
+        reverse_kl_for_penalty = (
+            naive_reverse_kl_for_penalty if opd_mode == "naive" else split_alpha_reverse_kl_for_penalty
+        )
+
+        # Outcome-aware token-level KL filter:
+        #   Positive samples (success): only keep tokens where KL < 0
+        #     (student is below teacher → distill upward on those tokens)
+        #   Negative samples: only keep tokens where KL > 0
+        #     (student is overconfident vs teacher → penalize on those tokens)
+        # Sign mask is always computed from raw per-token reverse_kl, regardless of opd_mode.
+        if opd_outcome_selective_kl:
+            if success_mask[i]:
+                token_sign_mask = (reverse_kl < 0).float()
+            else:
+                token_sign_mask = (reverse_kl > 0).float()
+            reverse_kl_for_penalty = reverse_kl_for_penalty * token_sign_mask
+
+        effective_adv = adv
+        if success_mask[i] and self_imitation_on_success:
+            # Successful-but-teacher-divergent trajectories should not be penalized by OPD.
+            # Unified mode: value=0 zeros OPD on success; value>0 adds self-imitation-style bonus.
+            reverse_kl_for_penalty = -success_self_imitation_adv_value * base_mask
+            if success_self_imitation_adv_value == 0.0:
+                naive_sample_loss = torch.zeros((), device=device, dtype=reverse_kl.dtype)
+                split_alpha_sample_loss = torch.zeros((), device=device, dtype=reverse_kl.dtype)
+                zeroed_success_samples += 1
+            else:
+                self_imitated_success_samples += 1
+        elif success_mask[i] and opd_zero_positive_advantage:
+            # Zero OPD KL penalty for positive samples, keep GRPO advantage unchanged.
+            # Positive samples are trained only by outcome reward, not OPD teacher distillation.
+            reverse_kl_for_penalty = torch.zeros_like(reverse_kl_for_penalty)
+            naive_sample_loss = torch.zeros((), device=device, dtype=reverse_kl.dtype)
+            split_alpha_sample_loss = torch.zeros((), device=device, dtype=reverse_kl.dtype)
+            zeroed_success_samples += 1
+
+        opd_coef = float(args.opd_kl_coef) * reverse_kl_mix_weight
+        advantages[i] = effective_adv - opd_coef * reverse_kl_for_penalty
+        reverse_kls.append(reverse_kl_for_penalty)
+        naive_sample_losses.append(float(naive_sample_loss.item()))
+        split_alpha_sample_losses.append(float(split_alpha_sample_loss.item()))
+
+        n = base_mask.sum().clamp(min=1.0)
+        main_adv_mag_sum += (effective_adv.abs() * base_mask).sum().item()
+        opd_kl_adv_mag_sum += (reverse_kl_for_penalty.abs() * base_mask).sum().item()
+        mask_count += n.item()
+        assistant_token_count += int(assistant_mask.sum().item())
+        if raw_tool_vals.numel() > 0:
+            tool_kl_sum += raw_tool_vals.sum().item()
+            tool_kl_count += raw_tool_vals.numel()
+        if raw_non_tool_vals.numel() > 0:
+            # Raw mean over all non-tool tokens (before top-p filtering).
+            non_tool_kl_sum += raw_non_tool_vals.sum().item()
+            non_tool_kl_count += raw_non_tool_vals.numel()
+            # Sequence-level aggregated non-tool KL (e.g., top-k/top-n), matching OPD loss behavior.
+            non_tool_top_agg = _aggregate_non_tool_reverse_kl(non_tool_vals)
+            non_tool_top_agg_sum += float(non_tool_top_agg.item())
+            non_tool_top_agg_count += 1
+        if raw_answer_vals.numel() > 0:
+            answer_kl_sum += raw_answer_vals.sum().item()
+            answer_kl_count += raw_answer_vals.numel()
 
     # Store reverse KL for logging
     rollout_data["opd_reverse_kl"] = reverse_kls
+    rollout_data["opd/naive_loss"] = naive_sample_losses
+    rollout_data["opd/split_alpha_loss"] = split_alpha_sample_losses
+    rollout_data["opd/mode"] = [0.0 if opd_mode == "naive" else 1.0]
+    rollout_data["opd/alpha"] = [alpha]
+    rollout_data["opd/answer_alpha"] = [answer_alpha]
+    rollout_data["opd/split_alpha_top_p"] = [split_alpha_top_p]
+    rollout_data["opd/reverse_kl_mix_weight"] = [reverse_kl_mix_weight]
+    rollout_data["opd/zeroed_success_ratio"] = [float(zeroed_success_samples) / max(len(advantages), 1)]
+    rollout_data["opd/self_imitated_success_samples"] = [float(self_imitated_success_samples)]
+    rollout_data["opd/positive_reverse_kl_mean"] = (
+        [positive_reverse_kl_sum / positive_reverse_kl_count] if positive_reverse_kl_count > 0 else [0.0]
+    )
+    rollout_data["opd/negative_reverse_kl_mean"] = (
+        [negative_reverse_kl_sum / negative_reverse_kl_count] if negative_reverse_kl_count > 0 else [0.0]
+    )
+    rollout_data["opd/negative_sample_ratio"] = [float(negative_reverse_kl_count) / max(len(advantages), 1)]
+
+    # Logp stats under logps/ for wandb group (teacher = reference, rollout = policy at rollout).
+    rollout_data["logps/positive_teacher_logp_mean"] = (
+        [positive_teacher_logp_sum / positive_teacher_logp_count] if positive_teacher_logp_count > 0 else [0.0]
+    )
+    rollout_data["logps/negative_teacher_logp_mean"] = (
+        [negative_teacher_logp_sum / negative_teacher_logp_count] if negative_teacher_logp_count > 0 else [0.0]
+    )
+    rollout_data["logps/positive_rollout_logp_mean"] = (
+        [positive_rollout_logp_sum / positive_rollout_logp_count] if positive_rollout_logp_count > 0 else [0.0]
+    )
+    rollout_data["logps/negative_rollout_logp_mean"] = (
+        [negative_rollout_logp_sum / negative_rollout_logp_count] if negative_rollout_logp_count > 0 else [0.0]
+    )
+
+    # Ratio of main adv magnitude to opd_kl adv magnitude (reward/ for wandb)
+    if mask_count > 0:
+        main_mag = main_adv_mag_sum / mask_count
+        opd_mag = opd_kl_adv_mag_sum / mask_count
+        ratio = main_mag / (opd_mag + 1e-12)
+        rollout_data["opd_adv_main_to_kl_ratio"] = [ratio]
+    else:
+        rollout_data["opd_adv_main_to_kl_ratio"] = [0.0]
+
+    rollout_data["opd/tool_kl_mean"] = [tool_kl_sum / tool_kl_count] if tool_kl_count > 0 else [0.0]
+    rollout_data["opd/non_tool_kl_mean"] = [non_tool_kl_sum / non_tool_kl_count] if non_tool_kl_count > 0 else [0.0]
+    rollout_data["opd/non_tool_top_agg_kl_mean"] = (
+        [non_tool_top_agg_sum / non_tool_top_agg_count] if non_tool_top_agg_count > 0 else [0.0]
+    )
+    rollout_data["opd/answer_kl_mean"] = [answer_kl_sum / answer_kl_count] if answer_kl_count > 0 else [0.0]
+
+    # Log ratios instead of raw counts for tool/answer/non-tool assistant tokens.
+    if assistant_token_count > 0:
+        tool_ratio = float(tool_kl_count) / float(assistant_token_count)
+        answer_ratio = float(answer_kl_count) / float(assistant_token_count)
+        non_tool_ratio = float(non_tool_kl_count) / float(assistant_token_count)
+    else:
+        tool_ratio = 0.0
+        answer_ratio = 0.0
+        non_tool_ratio = 0.0
+
+    rollout_data["opd/tool_token_count"] = [tool_ratio]
+    rollout_data["opd/answer_token_count"] = [answer_ratio]
+    rollout_data["opd/non_tool_token_count"] = [non_tool_ratio]
+    rollout_data["opd/assistant_token_count"] = [float(assistant_token_count)]
 
 
 def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) -> None:
@@ -419,6 +883,65 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
             chunk_lengths = [chunk.size(0) for chunk in advantages]
             advantages = list(torch.split(whitened_advs_flat, chunk_lengths))
 
+    # OPD diagnostics: report KL part of advantage only (not full advantage), so e.g. success when self_sft shows 0.
+    success_mask = _extract_success_mask_from_rollout_data(rollout_data, len(advantages))
+    pos_adv_sum = 0.0
+    pos_adv_count = 0
+    pos_abs_adv_sum = 0.0
+    neg_adv_sum = 0.0
+    neg_adv_count = 0
+    neg_abs_adv_sum = 0.0
+    if args.use_opd and "opd_reverse_kl" in rollout_data:
+        opd_reverse_kl_list = rollout_data["opd_reverse_kl"]
+        opd_coef = float(args.opd_kl_coef) * float(getattr(args, "reverse_kl_mix_weight", 1.0))
+        for i in range(len(advantages)):
+            rkl = opd_reverse_kl_list[i]
+            if loss_masks is not None:
+                mask = loss_masks[i].to(device=rkl.device).float()
+                kl_adv = -opd_coef * rkl.to(dtype=mask.dtype)
+                adv_mean = (kl_adv * mask).sum() / mask.sum().clamp(min=1.0)
+                abs_adv_mean = (kl_adv.abs() * mask).sum() / mask.sum().clamp(min=1.0)
+            else:
+                adv_mean = (-opd_coef * rkl).mean() if rkl.numel() > 0 else rkl.new_zeros(())
+                abs_adv_mean = (opd_coef * rkl.abs()).mean() if rkl.numel() > 0 else rkl.new_zeros(())
+            v = float(adv_mean.item())
+            abs_v = float(abs_adv_mean.item())
+            if success_mask[i]:
+                pos_adv_sum += v
+                pos_abs_adv_sum += abs_v
+                pos_adv_count += 1
+            else:
+                neg_adv_sum += v
+                neg_abs_adv_sum += abs_v
+                neg_adv_count += 1
+    else:
+        for i, adv in enumerate(advantages):
+            if loss_masks is not None:
+                mask = loss_masks[i].to(device=adv.device).float()
+                adv_mean = (adv * mask).sum() / mask.sum().clamp(min=1.0)
+                abs_adv_mean = (adv.abs() * mask).sum() / mask.sum().clamp(min=1.0)
+            else:
+                adv_mean = adv.mean() if adv.numel() > 0 else adv.new_zeros(())
+                abs_adv_mean = adv.abs().mean() if adv.numel() > 0 else adv.new_zeros(())
+            v = float(adv_mean.item())
+            abs_v = float(abs_adv_mean.item())
+            if success_mask[i]:
+                pos_adv_sum += v
+                pos_abs_adv_sum += abs_v
+                pos_adv_count += 1
+            else:
+                neg_adv_sum += v
+                neg_abs_adv_sum += abs_v
+                neg_adv_count += 1
+    rollout_data["opd/positive_adv_mean_post_norm"] = [pos_adv_sum / pos_adv_count] if pos_adv_count > 0 else [0.0]
+    rollout_data["opd/negative_adv_mean_post_norm"] = [neg_adv_sum / neg_adv_count] if neg_adv_count > 0 else [0.0]
+    rollout_data["opd/positive_abs_adv_mean_post_norm"] = (
+        [pos_abs_adv_sum / pos_adv_count] if pos_adv_count > 0 else [0.0]
+    )
+    rollout_data["opd/negative_abs_adv_mean_post_norm"] = (
+        [neg_abs_adv_sum / neg_adv_count] if neg_adv_count > 0 else [0.0]
+    )
+
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = returns
 
@@ -478,6 +1001,7 @@ def policy_loss_function(
     batch: RolloutBatch,
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+    model: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute policy loss (PPO/GSPO) and metrics.
 
@@ -503,6 +1027,8 @@ def policy_loss_function(
         "tis", "ois", "tis_clipfrac" are included when the respective features
         are enabled.
     """
+
+
     advantages = torch.cat(batch["advantages"], dim=0)
     old_log_probs = batch["rollout_log_probs"] if args.use_rollout_logprobs else batch["log_probs"]
 
@@ -510,13 +1036,15 @@ def policy_loss_function(
     total_lengths = batch["total_lengths"]
     max_seq_lens = batch.get("max_seq_lens", None)
 
+    compute_entropy = args.entropy_coef != 0.0
+
     _, log_probs_and_entropy = get_log_probs_and_entropy(
         logits,
         args=args,
         unconcat_tokens=batch["unconcat_tokens"],
         total_lengths=total_lengths,
         response_lengths=response_lengths,
-        with_entropy=True,
+        with_entropy=compute_entropy,
         max_seq_lens=max_seq_lens,
     )
 
@@ -567,6 +1095,35 @@ def policy_loss_function(
         ppo_kl = old_log_probs - log_probs
 
     pg_loss, pg_clipfrac = compute_policy_loss(ppo_kl, advantages, args.eps_clip, args.eps_clip_high)
+
+    # model.py divides every logged scalar by num_samples_or_tokens once more.
+    # Keep "already-mean" diagnostics (gamma/mass/min/max/counts) numerically stable
+    # by pre-scaling them here so the extra division restores their true values.
+    if args.calculate_per_token_loss:
+        log_metric_scale = sum([torch.clamp_min(m.float().sum(), 1.0) for m in batch["loss_masks"]]).to(
+            device=advantages.device, dtype=advantages.dtype
+        )
+    else:
+        log_metric_scale = torch.tensor(
+            float(len(batch["response_lengths"])),
+            device=advantages.device,
+            dtype=advantages.dtype,
+        )
+
+    def _rescale_for_logging(metric: torch.Tensor) -> torch.Tensor:
+        return metric * log_metric_scale
+
+    # Upweight tool-calling tokens in the PG loss by a configurable multiplier.
+    # opd_tool_call_masks are CP-sliced response-length tensors (same shape as log_probs[i]),
+    # so concatenating them gives a flat indicator aligned with the flat pg_loss tensor.
+    toolcall_pg_loss_weight = getattr(args, "toolcall_pg_loss_weight", 1.0)
+    if toolcall_pg_loss_weight != 1.0:
+        tool_call_masks_list = batch.get("opd_tool_call_masks")
+        if tool_call_masks_list is not None:
+            tool_call_indicator = torch.cat(
+                [m.to(device=pg_loss.device).float() for m in tool_call_masks_list], dim=0
+            )
+            pg_loss = pg_loss * (1.0 + (toolcall_pg_loss_weight - 1.0) * tool_call_indicator)
 
     if args.use_opsm:
         pg_loss = pg_loss * opsm_mask
@@ -624,14 +1181,18 @@ def policy_loss_function(
     else:
         pg_loss_reducer = sum_of_sample_mean
 
+    pg_loss_per_token = pg_loss
     pg_loss = pg_loss_reducer(pg_loss)
     pg_clipfrac = sum_of_sample_mean(pg_clipfrac)
     ppo_kl = sum_of_sample_mean(ppo_kl)
 
     # entropy loss
-    entropy = log_probs_and_entropy["entropy"]
-    entropy = torch.cat(entropy, dim=0)
-    entropy_loss = sum_of_sample_mean(entropy)
+    if compute_entropy:
+        entropy = log_probs_and_entropy["entropy"]
+        entropy = torch.cat(entropy, dim=0)
+        entropy_loss = sum_of_sample_mean(entropy)
+    else:
+        entropy_loss = torch.zeros((), device=logits.device, dtype=logits.dtype)
 
     loss = pg_loss - args.entropy_coef * entropy_loss
 
@@ -660,6 +1221,22 @@ def policy_loss_function(
         rollout_log_probs = torch.cat(batch["rollout_log_probs"], dim=0)
         train_rollout_logprob_abs_diff = sum_of_sample_mean((old_log_probs - rollout_log_probs).abs())
 
+    # Log per-token PG loss separately for tool-call vs non-tool-call tokens when weighting is active.
+    toolcall_pg_loss_per_token_mean = None
+    nontoolcall_pg_loss_per_token_mean = None
+    if toolcall_pg_loss_weight != 1.0:
+        tool_call_masks_list = batch.get("opd_tool_call_masks")
+        if tool_call_masks_list is not None:
+            tc_indicator = torch.cat(
+                [m.to(device=pg_loss_per_token.device).float() for m in tool_call_masks_list], dim=0
+            )
+            tc_mask = tc_indicator > 0
+            ntc_mask = ~tc_mask
+            if tc_mask.any():
+                toolcall_pg_loss_per_token_mean = pg_loss_per_token[tc_mask].mean().clone().detach()
+            if ntc_mask.any():
+                nontoolcall_pg_loss_per_token_mean = pg_loss_per_token[ntc_mask].mean().clone().detach()
+
     reported_loss = {
         "loss": loss.clone().detach(),
         "pg_loss": pg_loss.clone().detach(),
@@ -670,6 +1247,11 @@ def policy_loss_function(
 
     if train_rollout_logprob_abs_diff is not None:
         reported_loss["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diff.clone().detach()
+
+    if toolcall_pg_loss_per_token_mean is not None:
+        reported_loss["toolcall_pg_loss"] = toolcall_pg_loss_per_token_mean
+    if nontoolcall_pg_loss_per_token_mean is not None:
+        reported_loss["nontoolcall_pg_loss"] = nontoolcall_pg_loss_per_token_mean
 
     if args.use_kl_loss:
         reported_loss["kl_loss"] = kl_loss.clone().detach()
@@ -691,6 +1273,24 @@ def policy_loss_function(
         opd_reverse_kl = torch.cat(batch["opd_reverse_kl"], dim=0)
         reported_loss["opd_reverse_kl"] = sum_of_sample_mean(opd_reverse_kl).clone().detach()
 
+    # Keep OPD/GRPO scalar diagnostics.
+    opd_diag = _compute_opd_loss_assistant_only(
+        args=args,
+        batch=batch,
+        student_log_probs=log_probs_and_entropy["log_probs"],
+        sum_of_sample_mean=sum_of_sample_mean,
+    )
+    if opd_diag is not None:
+        opd_loss_assistant_only, assistant_token_count = opd_diag
+        grpo_loss_assistant_only = sum_of_sample_mean(pg_loss_per_token)
+        reported_loss.update(
+            {
+                "assistant_token_count": _rescale_for_logging(assistant_token_count),
+                "opd_loss_assistant_only": opd_loss_assistant_only.clone().detach(),
+                "grpo_loss_assistant_only": grpo_loss_assistant_only.clone().detach(),
+            }
+        )
+
     return loss, reported_loss
 
 
@@ -699,6 +1299,7 @@ def value_loss_function(
     batch: RolloutBatch,
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+    model: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute clipped value loss and metrics.
 
@@ -757,6 +1358,7 @@ def sft_loss_function(
     batch: RolloutBatch,
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+    model: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute supervised fine-tuning loss over response tokens.
 
@@ -808,6 +1410,7 @@ def loss_function(
     batch: RolloutBatch,
     num_microbatches: int,
     logits: torch.Tensor,
+    model: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, int | torch.Tensor, dict[str, list[str] | torch.Tensor]]:
     """Dispatch to the configured loss and rescale for Megatron integration.
 
@@ -855,10 +1458,16 @@ def loss_function(
         case _:
             raise ValueError(f"Unknown loss type: {args.loss_type}")
 
-    if args.recompute_loss_function:
-        loss, log = checkpoint(func, args, batch, logits, sum_of_sample_mean)
+    if func is policy_loss_function:
+        if args.recompute_loss_function:
+            loss, log = checkpoint(func, args, batch, logits, sum_of_sample_mean, model)
+        else:
+            loss, log = func(args, batch, logits, sum_of_sample_mean, model)
     else:
-        loss, log = func(args, batch, logits, sum_of_sample_mean)
+        if args.recompute_loss_function:
+            loss, log = checkpoint(func, args, batch, logits, sum_of_sample_mean)
+        else:
+            loss, log = func(args, batch, logits, sum_of_sample_mean)
 
     # Here we need to divide by cp_size because to cancel the multiply in Megatron.
     global_batch_size = batch.get("dynamic_global_batch_size", args.global_batch_size)

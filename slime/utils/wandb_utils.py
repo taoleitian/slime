@@ -150,8 +150,15 @@ def init_wandb_secondary(args, router_addr=None):
 def _init_wandb_common():
     wandb.define_metric("train/step")
     wandb.define_metric("train/*", step_metric="train/step")
+    # Gradient diagnostics are logged as `grad/*` (without `train/` prefix).
+    wandb.define_metric("grad/*", step_metric="train/step")
     wandb.define_metric("rollout/step")
     wandb.define_metric("rollout/*", step_metric="rollout/step")
+    # Rollout-side auxiliary metrics may be logged outside `rollout/*`.
+    wandb.define_metric("reward/*", step_metric="rollout/step")
+    wandb.define_metric("tool_calls/*", step_metric="rollout/step")
+    wandb.define_metric("opd/*", step_metric="rollout/step")
+    wandb.define_metric("logps/*", step_metric="rollout/step")
     wandb.define_metric("multi_turn/*", step_metric="rollout/step")
     wandb.define_metric("passrate/*", step_metric="rollout/step")
     wandb.define_metric("eval/step")

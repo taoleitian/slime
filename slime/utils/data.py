@@ -13,6 +13,10 @@ try:
 except ImportError:
     pq = None
 
+from slime.utils.chat_message_normalize import (
+    normalize_messages_for_sft_prompt,
+    normalize_messages_for_string_chat_template,
+)
 from slime.utils.types import MultimodalTypes, Sample
 
 from .timer import Timer
@@ -122,6 +126,9 @@ def _build_messages(data: dict, prompt_key: str, as_conversation: bool, multimod
         else:
             prompt = [{"role": "user", "content": prompt}]
 
+    if isinstance(prompt, list):
+        prompt = normalize_messages_for_sft_prompt(prompt)
+
     if multimodal_keys:
         # Build mapping: placeholder -> (MultimodalType, content_list)
         multimodals = {}
@@ -200,7 +207,14 @@ class Dataset:
             as_conversation = apply_chat_template or (multimodal_keys is not None)
             prompt = _build_messages(data, prompt_key, as_conversation, multimodal_keys)
 
-            metadata = data.get(metadata_key) or {}
+            metadata = dict(data.get(metadata_key) or {})
+            # Merge top-level "hint" into metadata (e.g. for Search-R1 OPD with --search-r1-use-hint).
+            if "hint" in data and data["hint"] is not None:
+                metadata["hint"] = data["hint"]
+            # Multi-hop JSONL: hop_chain lives under extra_info (see data/synthetic/... open_researcher format).
+            ex = data.get("extra_info")
+            if isinstance(ex, dict) and ex.get("hop_chain") is not None:
+                metadata["hop_chain"] = ex["hop_chain"]
             tools = None
             if tool_key is not None and tool_key in data:
                 tools = data[tool_key]
@@ -212,8 +226,13 @@ class Dataset:
                 metadata["tools"] = tools
 
             if apply_chat_template:
+                prompt_for_template = (
+                    normalize_messages_for_string_chat_template(prompt)
+                    if isinstance(prompt, list)
+                    else prompt
+                )
                 output_prompt = tokenizer.apply_chat_template(
-                    prompt,
+                    prompt_for_template,
                     tools=tools,
                     tokenize=False,
                     add_generation_prompt=True,
@@ -235,7 +254,7 @@ class Dataset:
             origin_samples.append(
                 Sample(
                     prompt=output_prompt,
-                    label=data[label_key] if label_key is not None else None,
+                    label=data.get(label_key) if label_key is not None else None,
                     metadata=metadata,
                     multimodal_inputs=multimodal_inputs,
                 )
@@ -285,11 +304,11 @@ def process_rollout_data(args, rollout_data_ref, dp_rank, dp_size):
     assert len(rollout_data_ref) == dp_size
     rollout_data = ray.get(rollout_data_ref[dp_rank].inner)
 
-    partition = rollout_data.pop("partition")
+    partition = rollout_data["partition"]
     total_lengths = rollout_data["total_lengths"]
 
     # save the seqlen of the whole rollout batch
     Timer().seq_lens = total_lengths
     rollout_data["total_lengths"] = [total_lengths[i] for i in partition]
-
+    # keep partition in rollout_data for log_rollout_data (OPD vs EM pearson/auroc)
     return rollout_data

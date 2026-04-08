@@ -1,0 +1,43 @@
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  generateName: nfs-session-
+  namespace: bonete54
+spec:
+  queue: bonete54
+  minAvailable: 1
+  tasks:
+    - name: tools
+      replicas: 1
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          schedulerName: volcano
+          restartPolicy: Never
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: pvc-vast-bonete54
+          containers:
+            - name: shell
+              image: ubuntu:22.04
+              imagePullPolicy: IfNotPresent
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+              command: ["/bin/bash", "-lc"]
+              args:
+                - |
+                  echo "[nfs-session] PVC mounted at /data"
+                  ls -lh /data/
+                  df -h /data
+                  sleep 7d
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "4Gi"
+                limits:
+                  cpu: "4"
+                  memory: "8Gi"

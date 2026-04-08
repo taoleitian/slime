@@ -1,0 +1,210 @@
+#!/bin/bash
+
+# Search-R1 + GRPO only: Qwen3-4B student (no OPD teacher)
+# 8x B200 (192 GB each) GPU layout:
+#   GPU 0-7    →  Student training + rollout colocated (DP=8)
+#
+# Run inside the training pod (slimerl/slime:v0.2.1).
+# PVC mounted at /data; user data under /data/users/leitian with:
+#   /data/users/leitian/models/{Qwen3-4B, Qwen3-4B_torch_dist}
+#   /data/users/leitian/asearcher_en_no_math_train/train.parquet
+#
+# To use ASearcher (en, no-math): prepare train.parquet under /data/users/leitian/asearcher_en_no_math_train/
+# then set PROMPT_DATA=/data/users/leitian/asearcher_en_no_math_train/train.parquet
+#
+# The retrieval server runs on a remote machine. Set RETRIEVAL_URL env var.
+#
+# Prerequisites:
+#   1. bash examples/search-r1/prepare-search-r1-qwen3-4B-8gpu-b200.sh
+#   2. Ensure the remote retrieval server is running and reachable.
+#
+# Usage: bash examples/search-r1/run-search-r1-qwen4b_grpo.sh
+
+set -ex
+cd /root/slime
+source ~/.bashrc 2>/dev/null || true
+
+# ── Cleanup any previous run ───────────────────────────────────────────────────
+ray stop --force 2>/dev/null || true
+sleep 2
+pkill -f "ray::" || true
+pkill -f "sglang::" || true
+pkill -f "raylet" || true
+pkill -f "sglang.launch_server" || true
+rm -rf /tmp/ray*
+
+# ── Remote retrieval server ───────────────────────────────────────────────────
+export RETRIEVAL_URL="http://localhost:8000/"
+
+# ── Paths (PVC at /data, user dir at /data/users/leitian) ─────────────────────
+TASK_NAME="Qwen3-4B_grpo_toolcall_pg_1.0"
+MODEL_DIR=${MODEL_DIR:-/data/users/leitian/models}
+DATA_DIR=${DATA_DIR:-/data/users/leitian}
+PROMPT_DATA=${PROMPT_DATA:-$DATA_DIR/asearcher_en_no_math_train/train.parquet}
+EXP_DIR_BASE=${EXP_DIR_BASE:-/data/users/leitian/ckpt/${TASK_NAME}}
+CKPT_DIR=${CKPT_DIR:-$EXP_DIR_BASE/ckpt}
+ROLLOUT_JSONL_DIR=${ROLLOUT_JSONL_DIR:-$EXP_DIR_BASE/rollout}
+EVAL_DATA=${EVAL_DATA:-/data/users/leitian/ASearcher-test-data/HotpotQA_rand1000/test_slime_eval.jsonl}
+
+MEGATRON_LM=${MEGATRON_LM:-/root/Megatron-LM}
+SLIME_DIR=${SLIME_DIR:-/root/slime}
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+
+if [ ! -f "$PROMPT_DATA" ]; then
+  echo "ERROR: Prompt data not found: $PROMPT_DATA"
+  echo "  For ASearcher data, prepare train.parquet under $DATA_DIR/asearcher_en_no_math_train/"
+  echo "  Then: export PROMPT_DATA=$DATA_DIR/asearcher_en_no_math_train/train.parquet"
+  exit 1
+fi
+
+# ── Student training on GPU 0-7 (8 GPUs) ─────────────────────────────────────
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export PYTHONBUFFERED=16
+
+HAS_NVLINK=1  # B200 8-GPU nodes have NVSwitch
+
+source "$SLIME_DIR/scripts/models/qwen3-4B.sh"
+
+CKPT_ARGS=(
+   --hf-checkpoint $MODEL_DIR/Qwen3-4B
+   --ref-load $MODEL_DIR/Qwen3-4B_torch_dist
+   --load $CKPT_DIR
+   --save $CKPT_DIR
+   --save-interval 50
+)
+EVAL_ARGS=(
+   --eval-interval 50
+   --skip-eval-before-train
+   --eval-prompt-data hotpotqa_val "$EVAL_DATA"
+   --eval-input-key prompt
+   --eval-label-key reward_model
+   # Eval uses raw_reward (0/1 EM) from reward dict; training uses --reward-key reward.
+   --eval-reward-key raw_reward
+)
+
+ROLLOUT_ARGS=(
+   --prompt-data $PROMPT_DATA
+   --input-key prompt
+   --label-key reward_model
+   # reward_func returns dict; use "reward" for training (total_reward), raw_reward for eval.
+   --reward-key reward
+   # generate_with_search_qwen3.generate builds chat template explicitly; do not also enable dataset-level template.
+   --rollout-shuffle
+   --num-rollout 3000
+   --rollout-batch-size 64
+   --n-samples-per-prompt 8
+   --rollout-max-response-len 8192
+   --rollout-temperature 1
+   --rollout-jsonl-dir "$ROLLOUT_JSONL_DIR"
+
+   --global-batch-size 64
+   --balance-data
+)
+
+PERF_ARGS=(
+   --tensor-model-parallel-size 1
+   --pipeline-model-parallel-size 1
+   --context-parallel-size 1
+   --expert-model-parallel-size 1
+   --expert-tensor-parallel-size 1
+
+   --recompute-granularity full
+   --recompute-method uniform
+   --recompute-num-layers 1
+
+   --use-dynamic-batch-size
+   --max-tokens-per-gpu 32768
+)
+
+GRPO_ARGS=(
+   --advantage-estimator grpo
+   # pure GRPO, no OPD
+   --kl-loss-coef 0.00
+   --kl-loss-type low_var_kl
+   --entropy-coef 0.00
+   --eps-clip 0.2
+   --eps-clip-high 0.28
+   --calculate-per-token-loss
+   # Upweight PG loss on tool-calling tokens (1.0 = no-op; e.g. 2.0 doubles their PG loss)
+   --toolcall-pg-loss-weight ${TOOLCALL_PG_LOSS_WEIGHT:-1.0}
+)
+
+OPTIMIZER_ARGS=(
+   --optimizer adam
+   --lr 1e-6
+   --lr-decay-style constant
+   --weight-decay 0.01
+   --adam-beta1 0.9
+   --adam-beta2 0.98
+)
+
+WANDB_ARGS=(
+   --use-wandb
+   --wandb-project slime-grpo-asearcher
+   --wandb-group ${TASK_NAME}
+   --wandb-key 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
+)
+
+# Colocated: 8 GPUs = 8 training actors (DP=8) + 8 rollout engines (one per GPU)
+SGLANG_ARGS=(
+   --rollout-num-gpus-per-engine 1
+   --sglang-mem-fraction-static 0.6
+)
+
+MISC_ARGS=(
+   --attention-dropout 0.0
+   --hidden-dropout 0.0
+   --accumulate-allreduce-grads-in-fp32
+   --attention-softmax-in-fp32
+   --attention-backend flash
+)
+
+CUSTOM_ARGS=(
+   --custom-generate-function-path generate_with_search_qwen3.generate
+   --custom-rm-path generate_with_search_qwen3.reward_func
+   --custom-rollout-log-function-path search_r1_rollout_log.log_rollout
+   --search-r1-outcome-reward-coef 1.0
+   --search-r1-format-score 0.2
+   --search-r1-zero-advantage-return-zero
+)
+
+# ── Launch Ray cluster on GPU 0-7 (8 GPUs: 8 actors + 8 rollout engines) ─────
+export MASTER_ADDR=${MASTER_ADDR:-"127.0.0.1"}
+ray start --head \
+    --node-ip-address ${MASTER_ADDR} \
+    --num-gpus 8 \
+    --disable-usage-stats \
+    --dashboard-host=0.0.0.0 \
+    --dashboard-port=8265
+
+cd $SLIME_DIR
+
+RUNTIME_ENV_JSON="{
+  \"env_vars\": {
+    \"PYTHONPATH\": \"$MEGATRON_LM:$SLIME_DIR/examples/search-r1:$SCRIPT_DIR\",
+    \"CUDA_DEVICE_MAX_CONNECTIONS\": \"1\",
+    \"NCCL_NVLS_ENABLE\": \"${HAS_NVLINK}\",
+    \"WANDB_API_KEY\": \"${WANDB_API_KEY}\",
+    \"RETRIEVAL_URL\": \"${RETRIEVAL_URL}\",
+    \"PYTORCH_CUDA_ALLOC_CONF\": \"\"
+  }
+}"
+
+ray job submit --address="http://127.0.0.1:8265" \
+   --runtime-env-json="${RUNTIME_ENV_JSON}" \
+   -- python3 train.py \
+   --actor-num-nodes 1 \
+   --actor-num-gpus-per-node 8 \
+   --num-gpus-per-node 8 \
+   --colocate \
+   ${MODEL_ARGS[@]} \
+   ${CKPT_ARGS[@]} \
+   ${ROLLOUT_ARGS[@]} \
+   ${OPTIMIZER_ARGS[@]} \
+   ${GRPO_ARGS[@]} \
+   ${WANDB_ARGS[@]} \
+   ${PERF_ARGS[@]} \
+   ${EVAL_ARGS[@]} \
+   ${SGLANG_ARGS[@]} \
+   ${MISC_ARGS[@]} \
+   ${CUSTOM_ARGS[@]}

@@ -28,7 +28,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer
-
+torch.backends.cuda.enable_cudnn_sdp(False)
 
 def load_corpus(corpus_path: str):
     corpus = datasets.load_dataset("json", data_files=corpus_path, split="train", num_proc=4)
@@ -396,6 +396,8 @@ if __name__ == "__main__":
         "--retriever_model", type=str, default="intfloat/e5-base-v2", help="Path of the retriever model."
     )
     parser.add_argument("--faiss_gpu", action="store_true", help="Use GPU for computation")
+    parser.add_argument("--host", type=str, default="0.0.0.0", help="Bind host for the server.")
+    parser.add_argument("--port", type=int, default=8000, help="Port for the server.")
 
     args = parser.parse_args()
 
@@ -417,5 +419,5 @@ if __name__ == "__main__":
     # 2) Instantiate a global retriever so it is loaded once and reused.
     retriever = get_retriever(config)
 
-    # 3) Launch the server. By default, it listens on http://127.0.0.1:8000
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # 3) Launch the server. By default, it listens on 0.0.0.0:8000
+    uvicorn.run(app, host=args.host, port=args.port)

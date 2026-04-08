@@ -77,7 +77,7 @@ SEARCH_R1_CONFIGS = {
     # ============== Local Search Configuration ==============
     # (Only used when search_backend="local")
     "local": {
-        "search_url": "http://127.0.0.1:8000/retrieve",  # URL of your local retrieval server
+        "search_url": "http://127.0.0.1:8000/",  # URL of your local retrieval server
         "proxy": None,
     },
 
@@ -163,6 +163,46 @@ cd slime/
 bash examples/search-r1/run_qwen2.5_3B.sh
 ```
 
+## Search-R1 Self-Distill (OPD)
+
+You can run Search-R1 with self-distillation by using the same model family for both
+student and teacher (teacher served by sglang as a fixed snapshot):
+
+```bash
+cd /root/slime
+export WANDB_API_KEY=your_wandb_key
+bash examples/search-r1/run-search-r1-qwen4b_self_distill.sh
+```
+
+Useful overrides:
+
+```bash
+TEACHER_HF_MODEL=/data/users/leitian/models/Qwen3-4B \
+STUDENT_HF_MODEL=/data/users/leitian/models/Qwen3-4B \
+STUDENT_TORCH_DIST=/data/users/leitian/models/Qwen3-4B_torch_dist \
+OPD_KL_COEF=0.05 \
+PROMPT_DATA=/data/users/leitian/asearcher_en_no_math_train/train.parquet \
+bash examples/search-r1/run-search-r1-qwen4b_self_distill.sh
+```
+
+Notes:
+- This script is fixed-teacher self-distill, not EMA teacher.
+- It uses `search_r1_self_distill_opd.reward_func`, where teacher prompt can be
+  different from student prompt (privileged context injection) while still
+  scoring the same student response tokens for OPD alignment.
+- Reference field parsing is configurable via env var:
+  `SELF_DISTILL_REFERENCE_PATHS="ground_truth.solution,reference_solution"`.
+- To fail fast when reference solution is missing, set:
+  `SELF_DISTILL_REQUIRE_REFERENCE=1`.
+
+Inspect your dataset schema and auto-suggest candidate reference paths:
+
+```bash
+python examples/search-r1/scripts/inspect_self_distill_label_schema.py \
+  --data /path/to/train.parquet \
+  --label-key reward_model
+```
+
 ## Code Structure
 
 To implement multi-turn conversation + tool-calling in slime, you only need to implement a custom data generation function and a reward model for the task. These correspond to the following 2 configuration items in the startup script:
@@ -211,17 +251,19 @@ conda create -n retriever python=3.10 -y
 conda activate retriever
 
 # Install PyTorch with CUDA support
-conda install pytorch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 pytorch-cuda=12.1 -c pytorch -c nvidia -y
+conda install pytorch torchvision==0.19.0 torchaudio pytorch-cuda -c pytorch -c nvidia -y
 
 # Install required packages
 pip install transformers datasets pyserini huggingface_hub
-conda install faiss-gpu=1.8.0 -c pytorch -c nvidia -y
+conda install faiss-gpu -c pytorch -c nvidia -y
 pip install uvicorn fastapi
 ```
 
 ### Step 3: Download Index and Corpus
 
-**Note:** The local retrieval files are large. You'll need approximately **60-70 GB** for download and **132 GB** after extraction. Make sure you have sufficient disk space.
+**Option A: Use pre-built Wiki 2018 (default)**
+
+The local retrieval files are large. You'll need approximately **60-70 GB** for download and **132 GB** after extraction. Make sure you have sufficient disk space.
 
 ```bash
 # Set your save path
@@ -236,6 +278,27 @@ cat $save_path/part_* > $save_path/e5_Flat.index
 # Decompress the corpus
 gzip -d $save_path/wiki-18.jsonl.gz
 ```
+
+**Option B: Build your own Wiki 2025 index**
+
+To use a 2025 Wikipedia knowledge base instead of wiki-18, run the build script:
+
+```bash
+# Quick test with 10k articles (a few minutes)
+python /root/slime/examples/search-r1/local_dense_retriever/build_wiki2025_index.py \
+    --output_dir ./wiki2025 \
+    --source huggingface \
+    --dataset NeuML/wikipedia-20250123 \
+    --max_docs 10000
+
+# Full build (~4.7M articles, may take hours)
+python /root/slime/examples/search-r1/local_dense_retriever/build_wiki2025_index.py \
+    --output_dir ./wiki2025 \
+    --source huggingface \
+    --dataset NeuML/wikipedia-20250123
+```
+
+Then use `--index_path ./wiki2025/e5_Flat.index` and `--corpus_path ./wiki2025/wiki-2025.jsonl` when starting the retrieval server.
 
 ### Step 4: Start Local Retrieval Server
 

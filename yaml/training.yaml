@@ -1,0 +1,113 @@
+# Volcano: an existing Job's spec cannot be updated via kubectl apply (only minAvailable,
+# task replicas, PriorityClassName). To replace: delete the job then apply again.
+#   kubectl delete job tlt-search -n bonete54 && kubectl apply -f yaml/training.yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: tlt-search
+  namespace: bonete54
+spec:
+  queue: bonete54
+  minAvailable: 1
+  plugins:
+    ssh: []
+    svc: []
+    env: []
+    pytorch: []
+  tasks:
+    - name: master
+      replicas: 1
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        metadata:
+          labels:
+            app: tlt-search
+            role: master
+        spec:
+          schedulerName: volcano
+          restartPolicy: Never
+          securityContext:
+            seccompProfile:
+              type: Unconfined
+          volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 100Gi
+            - name: data
+              persistentVolumeClaim:
+                claimName: pvc-vast-bonete54
+          tolerations:
+            - key: "rdma"
+              operator: "Exists"
+              effect: "NoSchedule"
+            - key: "nvidia.com/gpu"
+              operator: "Exists"
+              effect: "NoSchedule"
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app: tlt-search
+                      role: master
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: master
+              image: slimerl/slime:v0.2.1
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                capabilities:
+                  add: ["SYS_PTRACE"]
+              volumeMounts:
+                - name: dshm
+                  mountPath: /dev/shm
+                - name: data
+                  mountPath: /data
+              ports:
+                - name: torch
+                  containerPort: 23456
+              env:
+                - name: NPROC_PER_NODE
+                  value: "8"
+                - name: OMP_NUM_THREADS
+                  value: "8"
+                - name: NCCL_DEBUG
+                  value: "INFO"
+                - name: NCCL_IB_DISABLE
+                  value: "0"
+                - name: PYTHONUNBUFFERED
+                  value: "1"
+                # Set before apply: kubectl create secret generic wandb -n bonete54 --from-literal=api-key=...  (then switch to valueFrom)
+                - name: WANDB_API_KEY
+                  value: ""
+                - name: RETRIEVAL_URL
+                  value: "http://localhost:8000/retrieve"
+              command: ["/bin/bash", "-lc"]
+              args:
+                - |
+                  set -eo pipefail
+                  export DEBIAN_FRONTEND=noninteractive
+                  apt-get update -y
+                  apt-get install -y --no-install-recommends openssh-server openssh-client ca-certificates \
+                    ibverbs-utils rdmacm-utils perftest infiniband-diags
+                  mkdir -p /run/sshd && ssh-keygen -A
+                  /usr/sbin/sshd -D -e &
+                  echo "MASTER NODE STARTING"
+                  echo "MASTER_ADDR=$MASTER_ADDR"
+                  echo "WORLD_SIZE=$WORLD_SIZE"
+                  echo "RANK=$RANK"
+                  sleep 100d
+              resources:
+                requests:
+                  nvidia.com/gpu: "8"
+                  cpu: "104"
+                  memory: "2880Gi"
+                  rdma/rdma_shared_device_a: "8"
+                limits:
+                  nvidia.com/gpu: "8"
+                  cpu: "104"
+                  memory: "2880Gi"
+                  rdma/rdma_shared_device_a: "8"

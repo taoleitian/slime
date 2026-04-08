@@ -33,6 +33,7 @@ from .model_provider import get_model_provider_func, wrap_model_provider_with_fr
 logger = logging.getLogger(__name__)
 
 
+
 def get_optimizer_param_scheduler(args: Namespace, optimizer: MegatronOptimizer) -> OptimizerParamScheduler:
     """Create and configure the optimizer learning-rate/weight-decay scheduler.
 
@@ -157,6 +158,7 @@ def forward_only(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     store_prefix: str = "",
+    **forward_data_kwargs,
 ) -> dict[str, list[torch.Tensor]]:
     """Run forward passes only and collect non-loss outputs (e.g., logprobs).
 
@@ -241,6 +243,7 @@ def forward_only(
             response_lengths=response_lengths,
             with_entropy=args.use_rollout_entropy,
             max_seq_lens=batch.get("max_seq_lens", None),
+            **forward_data_kwargs,
         )
 
     # Turn on evaluation mode which disables dropout.
@@ -371,6 +374,11 @@ def train_one_step(
                 "rollout_log_probs",
                 "max_seq_lens",
                 "teacher_log_probs",
+                "teacher_topk_ids",
+                "teacher_topk_logprobs",
+                "teacher_topk_probs",
+                "opd_tool_call_masks",
+                "success_mask",
             ],
             args.data_pad_size_multiplier,
             args.qkv_format,
@@ -411,7 +419,7 @@ def train_one_step(
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
 
-        return output_tensor, partial(loss_function, args, batch, num_microbatches)
+        return output_tensor, partial(loss_function, args, batch, num_microbatches, model=model)
 
     # Forward pass.
     forward_backward_func = get_forward_backward_func()
@@ -634,10 +642,11 @@ def train(
             accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
             role = getattr(model[0], "role", "actor")
             role_tag = "" if role == "actor" else f"{role}-"
-            log_dict = {
-                f"train/{role_tag}{key}": val.mean().item() if isinstance(val, torch.Tensor) else val
-                for key, val in loss_dict.items()
-            }
+            log_dict = {}
+            for key, val in loss_dict.items():
+                metric_value = val.mean().item() if isinstance(val, torch.Tensor) else val
+                metric_key = key if key.startswith("grad/") else f"train/{role_tag}{key}"
+                log_dict[metric_key] = metric_value
             log_dict[f"train/{role_tag}grad_norm"] = grad_norm
             if args.enable_mtp_training:
                 log_dict[f"train/{role_tag}mtp_loss"] = mtp_losses
@@ -720,34 +729,76 @@ def save_hf_model(args, rollout_id: int, model: Sequence[DDP]) -> None:
         model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
         rollout_id (int): Rollout ID for path formatting.
     """
-    should_log = (
-        mpu.get_data_parallel_rank(with_context_parallel=True) == 0 and mpu.get_tensor_model_parallel_rank() == 0
+    is_save_rank = (
+        mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+        and mpu.get_tensor_model_parallel_rank() == 0
+        and mpu.get_pipeline_model_parallel_rank() == 0
     )
+    # Avoid tokenizers fork warnings and the associated deadlock risk.
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-    try:
+    path = Path(args.save_hf.format(rollout_id=rollout_id))
+    path.mkdir(parents=True, exist_ok=True)
+
+    if is_save_rank:
+        logger.info(f"Saving model in HuggingFace format to {path}")
+
+    if args.megatron_to_hf_mode == "raw":
+        import torch.distributed as dist
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+        from slime.backends.megatron_utils.update_weight.common import named_params_and_buffers
+        from slime.backends.megatron_utils.update_weight.hf_weight_iterator_base import HfWeightIteratorBase
+
+        hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        model_name = type(hf_config).__name__.lower() if args.model_name is None else args.model_name
+        quantization_config = getattr(hf_config, "quantization_config", None)
+
+        megatron_local_weights = dict(
+            named_params_and_buffers(
+                args,
+                model,
+                convert_to_global_name=True,
+                translate_gpu_to_cpu=False,
+            )
+        )
+        hf_weight_iterator = HfWeightIteratorBase.create(
+            args=args,
+            model=model,
+            model_name=model_name,
+            quantization_config=quantization_config,
+        )
+
+        state_dict = {}
+        for hf_named_tensors in hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights):
+            if is_save_rank:
+                for name, param in hf_named_tensors:
+                    state_dict[name] = param.detach().cpu()
+
+        if is_save_rank:
+            tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+            tokenizer.save_pretrained(path)
+
+            hf_model = AutoModelForCausalLM.from_pretrained(
+                args.hf_checkpoint, torch_dtype="auto", device_map="cpu", trust_remote_code=True
+            )
+            logger.info(f"Loaded converted weights into HuggingFace model: {hf_model.load_state_dict(state_dict, strict=False)}")
+            hf_model.save_pretrained(path)
+
+        dist.barrier()
+    else:
         from megatron.bridge import AutoBridge
         from slime.utils.megatron_bridge_utils import patch_megatron_model
 
-        path = Path(args.save_hf.format(rollout_id=rollout_id))
-
-        if should_log:
-            logger.info(f"Saving model in HuggingFace format to {path}")
-
         bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
-
-        path.mkdir(parents=True, exist_ok=True)
-
         with patch_megatron_model(model):
             bridge.save_hf_pretrained(
                 model,
                 path=path,
             )
 
-        if should_log:
-            logger.info(f"Successfully saved HuggingFace model to {path}")
-    except Exception as e:
-        if should_log:
-            logger.error(f"Failed to save HuggingFace format: {e}")
+    if is_save_rank:
+        logger.info(f"Successfully saved HuggingFace model to {path}")
 
 
 def initialize_model_and_optimizer(

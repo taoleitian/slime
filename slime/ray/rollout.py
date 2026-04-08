@@ -342,6 +342,7 @@ class RolloutManager:
 
         train_data = {
             "tokens": [sample.tokens for sample in samples],
+            "responses": [sample.response for sample in samples],
             "response_lengths": [sample.response_length for sample in samples],
             # some reward model, e.g. remote rm, may return multiple rewards,
             # we could use key to select the reward.
@@ -371,13 +372,107 @@ class RolloutManager:
         if samples[0].metadata and "raw_reward" in samples[0].metadata:
             train_data["raw_reward"] = [sample.metadata["raw_reward"] for sample in samples]
 
+        def _is_success_reward(v) -> bool:
+            if isinstance(v, dict):
+                for k in ("outcome_reward", "raw_reward", "reward", "value", "score"):
+                    vv = v.get(k, None)
+                    if isinstance(vv, (int, float)):
+                        return float(vv) == 1.0
+                return False
+            return isinstance(v, (int, float)) and float(v) == 1.0
+
+        if samples and all(
+            isinstance(getattr(s, "metadata", None), dict) and "success_mask" in s.metadata
+            for s in samples
+        ):
+            train_data["success_mask"] = [bool(s.metadata["success_mask"]) for s in samples]
+        else:
+            train_data["success_mask"] = [_is_success_reward(r) for r in train_data["raw_reward"]]
+
+        # Search-R1 div-by-tool-calls: pass raw (unweighted) reward for wandb logging
+        if any(getattr(s, "metadata", None) and s.metadata.get("search_r1_raw_reward") is not None for s in samples):
+            train_data["search_r1_raw_reward"] = [
+                s.metadata.get("search_r1_raw_reward") if s.metadata.get("search_r1_raw_reward") is not None else s.get_reward_value(self.args)
+                for s in samples
+            ]
+        if any(
+            getattr(s, "metadata", None) and s.metadata.get("search_r1_combined_reward_pre_norm") is not None
+            for s in samples
+        ):
+            train_data["search_r1_combined_reward_pre_norm"] = [
+                float(s.metadata.get("search_r1_combined_reward_pre_norm", 0.0))
+                if isinstance(getattr(s, "metadata", None), dict)
+                else 0.0
+                for s in samples
+            ]
+        # Optional Search-R1 scalar reward components for wandb tracking.
+        if any(
+            (isinstance(getattr(s, "reward", None), dict) and "format_reward" in s.reward)
+            or (isinstance(getattr(s, "metadata", None), dict) and "search_r1_format_reward" in s.metadata)
+            for s in samples
+        ):
+            train_data["format_reward"] = [
+                float(s.reward.get("format_reward", 0.0))
+                if isinstance(getattr(s, "reward", None), dict) and "format_reward" in s.reward
+                else float(s.metadata.get("search_r1_format_reward", 0.0))
+                if isinstance(getattr(s, "metadata", None), dict)
+                else 0.0
+                for s in samples
+            ]
+        if any(isinstance(getattr(s, "reward", None), dict) and "success_tool_bonus" in s.reward for s in samples):
+            train_data["search_r1_success_tool_bonus"] = [
+                float(s.reward.get("success_tool_bonus", 0.0))
+                if isinstance(getattr(s, "reward", None), dict)
+                else 0.0
+                for s in samples
+            ]
+
+        _tcp = "tool_calls/positive_tool_calling"
+        _tcn = "tool_calls/negative_tool_calling"
+        _tpc = "tool_calls/positive_sample_count"
+        _tnc = "tool_calls/negative_sample_count"
+        if samples and all(
+            isinstance(getattr(s, "metadata", None), dict) and _tcp in s.metadata and _tcn in s.metadata
+            for s in samples
+        ):
+            train_data[_tcp] = [int(s.metadata[_tcp]) for s in samples]
+            train_data[_tcn] = [int(s.metadata[_tcn]) for s in samples]
+        if samples and all(
+            isinstance(getattr(s, "metadata", None), dict) and _tpc in s.metadata and _tnc in s.metadata
+            for s in samples
+        ):
+            train_data[_tpc] = [int(s.metadata[_tpc]) for s in samples]
+            train_data[_tnc] = [int(s.metadata[_tnc]) for s in samples]
+
         # For rollout buffer
         if samples[0].metadata and "round_number" in samples[0].metadata:
             train_data["round_number"] = [sample.metadata["round_number"] for sample in samples]
 
+        def _collect_optional_response_aligned_field(field_name: str) -> list | None:
+            values = [getattr(sample, field_name, None) for sample in samples]
+            if all(v is None for v in values):
+                return None
+
+            normalized_values = []
+            for i, (value, sample) in enumerate(zip(values, samples, strict=False)):
+                if value is not None:
+                    normalized_values.append(value)
+                    continue
+
+                # Zero-length responses have no response-aligned payload and should be represented as empty lists.
+                if sample.response_length == 0:
+                    normalized_values.append([])
+                    continue
+
+                raise ValueError(
+                    f"Sample index {i} has response_length={sample.response_length}, but `{field_name}` is None."
+                )
+            return normalized_values
+
         # Add rollout log probabilities for off-policy correction
-        if samples[0].rollout_log_probs is not None:
-            train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
+        rollout_log_probs = _collect_optional_response_aligned_field("rollout_log_probs")
+        if rollout_log_probs is not None:
+            train_data["rollout_log_probs"] = rollout_log_probs
 
         if samples[0].rollout_routed_experts is not None:
             train_data["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
@@ -388,8 +483,37 @@ class RolloutManager:
         if any(sample.multimodal_train_inputs is not None for sample in samples):
             train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
 
-        if samples[0].teacher_log_probs is not None:
-            train_data["teacher_log_probs"] = [sample.teacher_log_probs for sample in samples]
+        teacher_log_probs = _collect_optional_response_aligned_field("teacher_log_probs")
+        if teacher_log_probs is not None:
+            train_data["teacher_log_probs"] = teacher_log_probs
+        teacher_topk_ids = _collect_optional_response_aligned_field("teacher_topk_ids")
+        if teacher_topk_ids is not None:
+            train_data["teacher_topk_ids"] = teacher_topk_ids
+        teacher_topk_logprobs = _collect_optional_response_aligned_field("teacher_topk_logprobs")
+        if teacher_topk_logprobs is not None:
+            train_data["teacher_topk_logprobs"] = teacher_topk_logprobs
+        teacher_topk_probs = _collect_optional_response_aligned_field("teacher_topk_probs")
+        if teacher_topk_probs is not None:
+            train_data["teacher_topk_probs"] = teacher_topk_probs
+        if hasattr(samples[0], "opd_token_mask"):
+            opd_token_mask = _collect_optional_response_aligned_field("opd_token_mask")
+            if opd_token_mask is not None:
+                train_data["opd_token_mask"] = opd_token_mask
+
+        # For samples that exceeded search step limit without a properly formatted final answer
+        # (e.g. Search-R1 max_turns with no <answer>...</answer>), set advantage to 0 in training.
+        # When generate sets metadata["zero_advantage"] (e.g. Search-R1: no <answer> in final response),
+        # use it so format_invalid_ratio in rollout log corresponds to zero-advantage samples.
+        def _zero_advantage(sample):
+            if "zero_advantage" in sample.metadata:
+                return bool(sample.metadata["zero_advantage"])
+            return (
+                sample.metadata.get("finish_reason") == "turns"
+                if "finish_reason" in sample.metadata
+                else sample.metadata.get("exceeded_search_step_limit", False)
+            )
+
+        train_data["zero_advantage"] = [_zero_advantage(s) for s in samples]
 
         return train_data
 
@@ -419,6 +543,7 @@ class RolloutManager:
             rollout_data["partition"] = partition
             for key in [
                 "tokens",
+                "responses",
                 "multimodal_train_inputs",
                 "response_lengths",
                 "rewards",
@@ -430,6 +555,16 @@ class RolloutManager:
                 "rollout_routed_experts",
                 "prompt",
                 "teacher_log_probs",
+                "teacher_topk_ids",
+                "teacher_topk_logprobs",
+                "teacher_topk_probs",
+                "opd_token_mask",
+                "zero_advantage",
+                "success_mask",
+                "tool_calls/positive_tool_calling",
+                "tool_calls/negative_tool_calling",
+                "tool_calls/positive_sample_count",
+                "tool_calls/negative_sample_count",
             ]:
                 if key not in data:
                     continue
@@ -438,6 +573,10 @@ class RolloutManager:
             # keys that need to be splited at train side
             for key in [
                 "raw_reward",
+                "search_r1_raw_reward",
+                "search_r1_combined_reward_pre_norm",
+                "format_reward",
+                "search_r1_success_tool_bonus",
                 "total_lengths",
             ]:
                 if key not in data:
@@ -496,6 +635,10 @@ def init_rollout_engines(args, pg, all_rollout_engines):
                 "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
             }.items()
         }
+        # Keep allocator configs empty for rollout engines. SGLang's TorchMemorySaver
+        # currently fails when expandable_segments is enabled via alloc conf env vars.
+        env_vars["PYTORCH_CUDA_ALLOC_CONF"] = ""
+        env_vars["PYTORCH_ALLOC_CONF"] = ""
 
         worker_type = "regular"
         if args.prefill_num_servers is not None:
@@ -530,8 +673,20 @@ def init_rollout_engines(args, pg, all_rollout_engines):
 
     # TODO: don't ray.get here to overlap train actor init with rollout engine init.
     # somehow if we don't sync here, the --debug-rollout-only mode will crash.
-    init_handles = [engine.init.remote(**(addr_and_ports[rank])) for rank, engine in rollout_engines]
-    ray.get(init_handles)
+    init_handles = [(rank, engine.init.remote(**(addr_and_ports[rank]))) for rank, engine in rollout_engines]
+    for rank, init_handle in init_handles:
+        try:
+            ray.get(init_handle)
+        except Exception as e:
+            logger.exception(
+                "Failed to initialize rollout engine rank=%s, addr_and_ports=%s. "
+                "Check the corresponding Ray worker logs for the underlying SGLang error.",
+                rank,
+                addr_and_ports[rank],
+            )
+            raise RuntimeError(
+                f"rollout engine init failed at rank={rank}, addr_and_ports={addr_and_ports[rank]}"
+            ) from e
 
     return num_new_engines
 
@@ -684,19 +839,83 @@ def _log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any]
         if custom_log_func(rollout_id, args, data, extra_metrics):
             return
 
+    def _is_numeric(v: Any) -> bool:
+        return isinstance(v, (int, float, np.number)) and not isinstance(v, bool)
+
+    def _collect_numeric_components(value: Any, prefix: str = "") -> dict[str, float]:
+        if _is_numeric(value):
+            return {prefix.rstrip(".") or "value": float(value)}
+        if not isinstance(value, dict):
+            return {}
+
+        out: dict[str, float] = {}
+        for key, sub_value in value.items():
+            # Skip bulky / non-metric bookkeeping payloads.
+            if key == "meta_info":
+                continue
+            child_prefix = f"{prefix}{key}."
+            out.update(_collect_numeric_components(sub_value, child_prefix))
+        return out
+
+    def _extract_main_eval_reward(value: Any, preferred_key: str | None) -> float | None:
+        if _is_numeric(value):
+            return float(value)
+        if not isinstance(value, dict):
+            return None
+
+        if preferred_key:
+            preferred_value = value.get(preferred_key)
+            if _is_numeric(preferred_value):
+                return float(preferred_value)
+
+        # Common conventions from reward model dict payloads.
+        for key in ("reward", "score", "value"):
+            candidate = value.get(key)
+            if _is_numeric(candidate):
+                return float(candidate)
+
+        # If only one numeric leaf exists, treat it as main reward.
+        numeric_leaves = _collect_numeric_components(value)
+        if len(numeric_leaves) == 1:
+            return next(iter(numeric_leaves.values()))
+        return None
+
     log_dict = extra_metrics or {}
+    reward_key = args.eval_reward_key or args.reward_key
     for key in data.keys():
         rewards = data[key]["rewards"]
-        log_dict[f"eval/{key}"] = sum(rewards) / len(rewards)
+        scalar_rewards: list[float] = []
+        component_values: dict[str, list[float]] = {}
+
+        for reward in rewards:
+            main_reward = _extract_main_eval_reward(reward, reward_key)
+            if main_reward is not None:
+                scalar_rewards.append(main_reward)
+
+            for component_name, component_value in _collect_numeric_components(reward).items():
+                component_values.setdefault(component_name, []).append(component_value)
+
+        if scalar_rewards:
+            log_dict[f"eval/{key}"] = sum(scalar_rewards) / len(scalar_rewards)
+        else:
+            logger.warning(
+                f"Skip eval/{key}: no scalar reward found in {len(rewards)} rewards "
+                f"(set --eval-reward-key/--reward-key if rewards are dicts)."
+            )
+
+        for component_name, values in component_values.items():
+            if values:
+                log_dict[f"eval/{key}/{component_name}"] = sum(values) / len(values)
+
         if (samples := data[key].get("samples")) is not None:
             log_dict |= dict_add_prefix(compute_metrics_from_samples(args, samples), f"eval/{key}/")
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
-        if args.log_passrate:
+        if args.log_passrate and scalar_rewards:
             log_dict |= dict_add_prefix(
                 compute_pass_rate(
-                    flat_rewards=rewards,
+                    flat_rewards=scalar_rewards,
                     group_size=args.n_samples_per_eval_prompt,
                 ),
                 f"eval/{key}-",

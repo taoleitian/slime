@@ -13,13 +13,40 @@ Usage:
 
     And update SEARCH_R1_CONFIGS:
         SEARCH_R1_CONFIGS = {
-            "search_url": "http://127.0.0.1:8000/retrieve",  # URL of local retrieval server
+            "search_url": "http://127.0.0.1:8000/",  # URL of local retrieval server
             "topk": 3,
             ...
         }
 """
 
 import aiohttp
+from urllib.parse import urlsplit
+
+
+def _candidate_search_urls(search_url: str) -> list[str]:
+    """Build candidate POST endpoints from user-provided retrieval URL."""
+    base = search_url.strip()
+    if not base:
+        return []
+
+    normalized = base.rstrip("/")
+    parsed = urlsplit(base)
+    is_root_url = parsed.scheme in {"http", "https"} and (parsed.path in {"", "/"})
+
+    # Keep user-provided endpoint first only when it is not root.
+    candidates = [] if is_root_url else [base]
+
+    if not normalized.endswith("/search"):
+        candidates.append(normalized + "/search")
+
+    # De-duplicate while preserving order.
+    seen = set()
+    deduped = []
+    for u in candidates:
+        if u not in seen:
+            deduped.append(u)
+            seen.add(u)
+    return deduped
 
 
 async def local_search(
@@ -37,22 +64,22 @@ async def local_search(
     it uses a search_url parameter.
 
     Args:
-        search_url: URL of the local retrieval server (e.g., "http://127.0.0.1:8000/retrieve")
+        search_url: URL of the local retrieval server (e.g., "http://127.0.0.1:8000/search")
         query: Search query string
         top_k: Number of results to retrieve
         timeout: Request timeout in seconds (default: 60)
         proxy: Proxy URL if needed (not used for local retrieval, kept for API compatibility)
-        snippet_only: If True, only return snippet (kept for API compatibility with google_search)
 
     Returns:
         List of dictionaries with format: [{"document": {"contents": '"<title>"\n<text>'}}]
         This matches the output format of google_search() from google_search_server.py
     """
-    # Prepare request payload for local retrieval server
+    # Prepare request payload for local search server.
+    # For OpenResearcher Tevatron backend (start_search_service.sh), we call /search with:
+    #   {"query": query, "topn": top_k}
     payload = {
-        "queries": [query],
-        "topk": top_k,
-        "return_scores": False,  # We don't need scores for compatibility with google_search_server
+        "query": query,
+        "topn": top_k,
     }
 
     # Send async request to local retrieval server
@@ -62,36 +89,65 @@ async def local_search(
     if proxy:
         session_kwargs["proxy"] = proxy
 
+    result = None
+    last_error = None
+    candidate_urls = _candidate_search_urls(search_url)
     try:
         async with aiohttp.ClientSession(**session_kwargs) as session:
-            async with session.post(search_url, json=payload, timeout=timeout_obj) as resp:
-                resp.raise_for_status()
-                result = await resp.json()
+            for candidate_url in candidate_urls:
+                try:
+                    async with session.post(
+                        candidate_url, json=payload, timeout=timeout_obj
+                    ) as resp:
+                        resp.raise_for_status()
+                        result = await resp.json()
+                        break
+                except Exception as e:
+                    last_error = e
+                    continue
     except Exception as e:
-        print(f"Error calling local search engine at {search_url}: {e}")
+        last_error = e
+
+    if result is None:
+        print(f"Error calling local search engine at {search_url}: {last_error}")
         return []
 
-    # Parse retrieval results
-    # Format from retrieval_server.py: {"result": [[{"document": {"id": "...", "contents": "..."}}]]}
-    retrieval_results = result.get("result", [[]])[0]
-    # Format to match google_search_server.py output
-    # Google format: [{"document": {"contents": '"<title>"\n<context>'}}]
-    contexts = []
+    # Normalize different backend response formats into google_search-style output
+    contexts: list[dict] = []
 
-    for item in retrieval_results:
-        # Extract contents from retrieval result
-        # retrieval_server returns: {"document": {"id": "...", "contents": '"Title"\nText...'}}
-        if isinstance(item, dict):
-            # Access the document dict first, then get contents
-            content = item.get("contents", "")
+    if isinstance(result, dict) and "result" in result:
+        # Legacy retrieval_server.py format:
+        # {"result": [[{"document": {"id": "...", "contents": '"Title"\\nText...'}}]]}
+        retrieval_results = result.get("result", [[]])[0]
+        for item in retrieval_results:
+            if not isinstance(item, dict):
+                continue
+            # Prefer nested document.contents if present
+            doc = item.get("document") if "document" in item else item
+            if isinstance(doc, dict):
+                content = doc.get("contents", "")
+            else:
+                content = ""
 
             if content:
-                # The contents are already in the correct format: '"Title"\nText content...'
-                # Just pass through as-is to match google_search format
                 contexts.append({"document": {"contents": content}})
             else:
-                # Empty content case - provide default values
                 contexts.append({"document": {"contents": '"No title."\nNo snippet available.'}})
 
-    # If no results found, return empty list (consistent with google_search_server.py)
+    elif isinstance(result, dict) and "results" in result:
+        # OpenResearcher Tevatron /search format:
+        # {"results": [{"title": "...", "summary": "...", "url": "..."}]}
+        for item in result.get("results", []):
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title") or "No title."
+            summary = item.get("summary") or ""
+            url = item.get("url") or ""
+
+            text_parts = [p for p in [summary, url] if p]
+            text = "\n".join(text_parts) if text_parts else "No snippet available."
+            contents = f"\"{title}\"\n{text}"
+            contexts.append({"document": {"contents": contents}})
+
+    # If no results found or unsupported format, contexts stays empty
     return contexts
