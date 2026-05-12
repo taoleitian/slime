@@ -1,0 +1,65 @@
+{
+  "eps": 0.001,
+  "clip": 5.0,
+  "rows": 1376,
+  "groups_prompt_hash": 180,
+  "v0_range_within_group_mean": 0.0005548205651873367,
+  "v0_range_within_group_max": 0.05191340789721277,
+  "concordance_with_vT": {
+    "linear_sum": {
+      "ok": 4230,
+      "total": 4637,
+      "rate": 0.9122277334483502
+    },
+    "linear_sum_clip5": {
+      "ok": 4230,
+      "total": 4637,
+      "rate": 0.9122277334483502
+    },
+    "log_sum": {
+      "ok": 4637,
+      "total": 4637,
+      "rate": 1.0
+    },
+    "log_sum_clip5": {
+      "ok": 4637,
+      "total": 4637,
+      "rate": 1.0
+    },
+    "log_sum_plus_outcome": {
+      "ok": 4637,
+      "total": 4637,
+      "rate": 1.0
+    },
+    "log_sum_plus_outcome_coef1": {
+      "ok": 4507,
+      "total": 4637,
+      "rate": 0.9719646323053699
+    }
+  },
+  "concordance_with_vT_plus_outcome_coef1": {
+    "ok": 4637,
+    "total": 4637,
+    "rate": 1.0
+  },
+  "group_pos_gt_neg": {
+    "linear_sum": {
+      "comparable_groups": 82,
+      "gt": 76,
+      "lt": 6,
+      "eq": 0,
+      "gt_rate": 0.926829268292683
+    },
+    "log_sum": {
+      "comparable_groups": 82,
+      "gt": 74,
+      "lt": 8,
+      "eq": 0,
+      "gt_rate": 0.9024390243902439
+    }
+  },
+  "telescope_error": {
+    "max_abs": 2.220446049250313e-16,
+    "mean_abs": 6.454785026890445e-19
+  }
+}

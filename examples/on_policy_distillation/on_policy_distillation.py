@@ -1,4 +1,5 @@
 import aiohttp
+import numpy as np
 import torch
 
 from slime.utils.types import Sample
@@ -83,7 +84,83 @@ def _build_teacher_text_with_reference(args, sample: Sample) -> str:
     return f"{prompt_str}\n<|im_start|>assistant\n{response}"
 
 
+def _extract_teacher_topk(
+    reward: dict,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract per-position top-k token IDs and log-probs from a sglang response dict.
+
+    sglang returns ``input_top_logprobs`` as a list[T] of list[k] of [logprob, token_id]
+    pairs. Returns two numpy arrays of shape [T, k]:
+        - topk_ids[t, :]     : token IDs at position t
+        - topk_logprobs[t, :]: log-probs at position t
+    Returns empty (0, 0) arrays when ``input_top_logprobs`` is absent.
+
+    Uses np.array() for vectorized C-level extraction instead of Python loops,
+    which is ~100x faster for typical T=4096, k=20 inputs.
+    """
+    top_lp_per_pos = reward.get("meta_info", {}).get("input_top_logprobs", [])
+    if not top_lp_per_pos:
+        return np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.float32)
+    try:
+        # Fast path: regular [T, k, 2] layout — one C-level copy.
+        arr = np.array(top_lp_per_pos, dtype=np.float64)  # [T, k, 2]
+        lps = arr[:, :, 0].astype(np.float32)
+        ids = arr[:, :, 1].astype(np.int32)
+        return ids, lps
+    except (ValueError, TypeError):
+        # Fallback for irregular k / malformed entries:
+        # sanitize rows then pad to dense [T, k_max] arrays.
+        rows_ids: list[list[int]] = []
+        rows_lps: list[list[float]] = []
+        k_max = 0
+        for candidates in top_lp_per_pos:
+            ids_row: list[int] = []
+            lps_row: list[float] = []
+            if isinstance(candidates, (list, tuple)):
+                for entry in candidates:
+                    if not (isinstance(entry, (list, tuple)) and len(entry) >= 2):
+                        continue
+                    lp, tok = entry[0], entry[1]
+                    try:
+                        tok_i = int(tok) if tok is not None else 0
+                    except Exception:
+                        tok_i = 0
+                    try:
+                        lp_f = float(lp) if lp is not None else -1e9
+                    except Exception:
+                        lp_f = -1e9
+                    ids_row.append(tok_i)
+                    lps_row.append(lp_f)
+
+            if not ids_row:
+                ids_row = [0]
+                lps_row = [0.0]
+
+            rows_ids.append(ids_row)
+            rows_lps.append(lps_row)
+            if len(ids_row) > k_max:
+                k_max = len(ids_row)
+
+        if k_max <= 0:
+            return np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.float32)
+
+        T = len(rows_ids)
+        topk_ids = np.zeros((T, k_max), dtype=np.int32)
+        topk_logprobs = np.full((T, k_max), -1e9, dtype=np.float32)
+        for i, (ids_row, lps_row) in enumerate(zip(rows_ids, rows_lps, strict=False)):
+            n = min(len(ids_row), k_max)
+            topk_ids[i, :n] = np.asarray(ids_row[:n], dtype=np.int32)
+            topk_logprobs[i, :n] = np.asarray(lps_row[:n], dtype=np.float32)
+        return topk_ids, topk_logprobs
+
+
 async def reward_func(args, sample, **kwargs):
+    # Request teacher top-k distributions when forward KL is selected.
+    top_logprobs_num = (
+        int(getattr(args, "opd_forward_kl_top_k", 10))
+        if getattr(args, "opd_kl_type", "reverse") == "forward"
+        else 0
+    )
     if getattr(args, "opd_teacher_use_reference_ground_truth", False):
         payload = {
             "text": _build_teacher_text_with_reference(args, sample),
@@ -93,7 +170,7 @@ async def reward_func(args, sample, **kwargs):
                 "skip_special_tokens": False,
             },
             "return_logprob": True,
-            "top_logprobs_num": 0,
+            "top_logprobs_num": top_logprobs_num,
             "logprob_start_len": 0,
         }
     else:
@@ -105,7 +182,7 @@ async def reward_func(args, sample, **kwargs):
                 "skip_special_tokens": False,
             },
             "return_logprob": True,
-            "top_logprobs_num": 0,
+            "top_logprobs_num": top_logprobs_num,
             "logprob_start_len": 0,
         }
     session_kwargs = {}
@@ -122,7 +199,9 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
     1. Extracts teacher log-probs from the reward response (which contains sglang's logprob output)
     2. Trims them to match the response length
     3. Stores them in sample.teacher_log_probs for OPD KL penalty computation
-    4. Returns scalar rewards (0.0 for pure distillation) compatible with GRPO/PPO
+    4. When --opd-kl-type=forward, also extracts top-k distributions into
+       sample.teacher_topk_ids and sample.teacher_topk_logprobs.
+    5. Returns scalar rewards (0.0 for pure distillation) compatible with GRPO/PPO
 
     Note: The reward_func calls the teacher server which returns token-level log-probs.
     For pure on-policy distillation without task rewards, we return 0.0 for each sample.
@@ -143,6 +222,20 @@ def post_process_rewards(args, samples: list[Sample], **kwargs):
 
     for sample, t_log_probs in zip(samples, teacher_log_probs, strict=False):
         sample.teacher_log_probs = t_log_probs
+
+    # Extract teacher top-k distributions for forward KL (only when requested).
+    if getattr(args, "opd_kl_type", "reverse") == "forward":
+        for sample, reward, resp_len in zip(samples, raw_rewards, response_lengths, strict=False):
+            topk_ids_full, topk_lp_full = _extract_teacher_topk(reward)
+            # Skip BOS (index 0) and trim to response length.
+            topk_ids_full = topk_ids_full[1:]
+            topk_lp_full = topk_lp_full[1:]
+            sample.teacher_topk_ids = (
+                np.ascontiguousarray(topk_ids_full[-resp_len:]) if resp_len > 0 else np.empty((0, 0), dtype=np.int32)
+            )
+            sample.teacher_topk_logprobs = (
+                np.ascontiguousarray(topk_lp_full[-resp_len:]) if resp_len > 0 else np.empty((0, 0), dtype=np.float32)
+            )
 
     # Return scalar rewards for GRPO/PPO advantage estimator
     # For pure on-policy distillation, we use 0.0 as the task reward.

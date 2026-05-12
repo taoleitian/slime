@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_parallel_region
 
 
 @torch.compile(dynamic=True)
@@ -197,6 +198,87 @@ class _VocabParallelEntropy(torch.autograd.Function):
 
 def compute_entropy_from_logits(logits: torch.Tensor, process_group) -> torch.Tensor:
     return _VocabParallelEntropy.apply(logits, process_group)
+
+
+def compute_topk_forward_kl(
+    logits: torch.Tensor,
+    teacher_topk_ids: torch.Tensor,
+    teacher_topk_logprobs: torch.Tensor,
+    process_group,
+    log_ratio_clip_max: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute top-k forward KL: KL(teacher_topk || student_topk) per token position.
+
+    Both teacher and student distributions are renormalised to the teacher's top-k support,
+    so no full-vocabulary softmax is required (O(k) per position instead of O(V)).
+
+    Handles vocab-parallel (tensor-parallel) logits via a gather + all-reduce pattern:
+    each TP rank contributes the logit values it owns, then a SUM all-reduce assembles
+    the complete top-k student logits.
+
+    Args:
+        logits: Vocab-parallel logits [T, V/TP] on each TP rank (float32).
+        teacher_topk_ids: Global token IDs [T, k] (int64).
+        teacher_topk_logprobs: Teacher log-probs for those tokens [T, k] (float32).
+        process_group: Tensor-parallel process group (or None when TP==1).
+        log_ratio_clip_max: Upper clipping threshold c for per-entry
+            log-ratio (log_p_teacher - log_p_student).
+
+    Returns:
+        Tuple:
+            - Per-position forward KL [T] (float32)
+            - Per-entry clip indicator [T, k] (float32, 1 when clipped else 0)
+    """
+    # Forward KL is computed on teacher top-10 support only.
+    k_limit = 10
+    if teacher_topk_ids.size(1) > k_limit:
+        teacher_topk_ids = teacher_topk_ids[:, :k_limit]
+        teacher_topk_logprobs = teacher_topk_logprobs[:, :k_limit]
+
+    local_vocab_size = logits.shape[-1]
+    device = logits.device
+
+    teacher_topk_ids = teacher_topk_ids.to(device=device, dtype=torch.long)
+    teacher_topk_logprobs = teacher_topk_logprobs.to(device=device, dtype=logits.dtype)
+
+    if process_group is not None and dist.get_world_size(group=process_group) > 1:
+        tp_rank = dist.get_rank(group=process_group)
+        vocab_start = tp_rank * local_vocab_size
+        vocab_end = vocab_start + local_vocab_size
+
+        # Mask tokens owned by this rank
+        in_range = (teacher_topk_ids >= vocab_start) & (teacher_topk_ids < vocab_end)  # [T, k]
+        local_ids = (teacher_topk_ids - vocab_start).clamp(0, local_vocab_size - 1)    # [T, k]
+
+        # Gather local logits; zero out tokens not on this rank
+        student_topk_logits = logits.gather(1, local_ids) * in_range.to(logits.dtype)  # [T, k]
+
+        # Differentiable reduce: forward=all_reduce SUM, backward=identity (each rank gets full grad).
+        # Must NOT use dist.all_reduce (in-place, bypasses autograd → gradients silently broken).
+        student_topk_logits = reduce_from_tensor_model_parallel_region(student_topk_logits)
+    else:
+        # TP==1: direct gather
+        local_ids = teacher_topk_ids.clamp(0, local_vocab_size - 1)
+        student_topk_logits = logits.gather(1, local_ids)  # [T, k]
+
+    # Renormalise student distribution over the k tokens
+    student_topk_log_probs = student_topk_logits - torch.logsumexp(student_topk_logits, dim=-1, keepdim=True)
+
+    # Renormalise teacher distribution over the k tokens
+    teacher_topk_log_probs_norm = teacher_topk_logprobs - torch.logsumexp(
+        teacher_topk_logprobs, dim=-1, keepdim=True
+    )
+    teacher_topk_probs_norm = teacher_topk_log_probs_norm.exp()
+
+    # KL(teacher || student) per position: Σ_j p̃(j) * min(log p̃(j) - log q̃(j), c)
+    # Only the log-ratio term is clipped; teacher probability weights are unchanged.
+    log_ratio = teacher_topk_log_probs_norm - student_topk_log_probs
+    clip_c = float(log_ratio_clip_max)
+    clipped_mask = (log_ratio > clip_c).to(logits.dtype)
+    log_ratio = torch.clamp_max(log_ratio, clip_c)
+
+    kl_per_pos = (teacher_topk_probs_norm * log_ratio).sum(dim=-1)
+    return kl_per_pos, clipped_mask  # [T], [T, k]
 
 
 def get_grpo_returns(

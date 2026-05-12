@@ -48,8 +48,8 @@ export RETRIEVAL_URL_EVAL="$(normalize_search_base_url "${RETRIEVAL_URL_EVAL}")"
 # Multi-hop JSONL: inject first N hop_chain steps (0=off).
 : "${SEARCH_R1_HOP_CHAIN_STEPS:=0}"
 
-TASK_NAME="${TASK_NAME:-4B_opd_full_select}"
-PROJECT_NAME="multi-doc-5hop_2doc_opd"
+TASK_NAME="${TASK_NAME:-4B_new_prompt}"
+PROJECT_NAME="qwen4b_instruct"
 PROMPT_DATA=${PROMPT_DATA:-/root/slime/data/synthetic/multi-doc/5hop_1docs_pass_train.jsonl}
 EXP_DIR_BASE=${EXP_DIR_BASE:-/data/users/leitian/ckpt/${PROJECT_NAME}/${TASK_NAME}}
 CKPT_DIR=${CKPT_DIR:-$EXP_DIR_BASE/ckpt}
@@ -74,15 +74,19 @@ fi
 # Disabling ref_gt so the teacher sees hop_chain hint instead of the reference answer string.
 OPD_TEACHER_USE_REF_GT=${OPD_TEACHER_USE_REF_GT:-false}
 OPD_TEACHER_REF_GT_FIELD=${OPD_TEACHER_REF_GT_FIELD:-ground_truth}
-# OPD split-alpha weights:
-#   tool alpha   = OPD_TOOL_KL_ALPHA
-#   answer alpha = OPD_ANSWER_KL_ALPHA (only when OPD_USE_ANSWER_KL=true)
-#   other alpha  = 1 - tool - answer (or 1 - tool when answer disabled)
+
 OPD_TOOL_KL_ALPHA=${OPD_TOOL_KL_ALPHA:-0.5}
 OPD_ANSWER_KL_ALPHA=${OPD_ANSWER_KL_ALPHA:-0.2}
-# In split_alpha mode, keep top-p KL tokens within each group (tool/non-tool).
+# Reverse KL per-token clip threshold c; enabled by default for this recipe.
+OPD_REVERSE_KL_CLIP=${OPD_REVERSE_KL_CLIP:-3.0}
+# In split_alpha mode, keep top-p tokens by |reverse-KL| within each group (tool/non-tool).
 # e.g. 0.2 = top 20%, 0.4 = top 40%, 1.0 = disable (use all tokens).
 OPD_SPLIT_ALPHA_TOP_P=${OPD_SPLIT_ALPHA_TOP_P:-1.0}
+# Entropy-based top-p token filter: only optimize the tokens with the highest student entropy.
+# Applied globally on all assistant tokens after split_alpha weighting.
+# e.g. 0.2 = only top 20% highest-entropy tokens, 1.0 = disable (use all tokens).
+# Requires --use-rollout-entropy; auto-enabled below when OPD_ENTROPY_TOP_P < 1.0.
+OPD_ENTROPY_TOP_P=${OPD_ENTROPY_TOP_P:-1.0}
 # Set to true to treat <answer>...</answer> as separate KL term; false = merge into non-tool
 OPD_USE_ANSWER_KL=${OPD_USE_ANSWER_KL:-False}
 # Whether to zero OPD KL penalty on positive samples (reward==1).
@@ -91,7 +95,7 @@ OPD_ZERO_POSITIVE_ADVANTAGE=${OPD_ZERO_POSITIVE_ADVANTAGE:-false}
 # Outcome-aware token-level KL filter:
 #   positive samples → only optimize tokens where KL < 0 (student below teacher)
 #   negative samples → only optimize tokens where KL > 0 (student overconfident vs teacher)
-OPD_OUTCOME_SELECTIVE_KL=${OPD_OUTCOME_SELECTIVE_KL:-true}
+OPD_OUTCOME_SELECTIVE_KL=${OPD_OUTCOME_SELECTIVE_KL:-false}
 
 # ── Teacher sglang servers (Qwen3-32B-AWorld on GPU 0 and 1) ─────────────────
 TEACHER_IP="127.0.0.1"
@@ -113,10 +117,10 @@ for IDX in 0 1; do
     echo "Killing teacher port $PORT pids: $pids"
     kill -9 $pids || true
   fi
-
+# --model-path /data/users/leitian/ckpt/multi-doc-5hop_1doc/grpo_5hop_1doc_baseline/ckpt/iter_0000399_hf
   echo "Starting teacher server $IDX (SearchAgent-8B-hq, TP=1 on GPU $IDX, port $PORT)..."
   CUDA_VISIBLE_DEVICES=$IDX python3 -m sglang.launch_server \
-      --model-path /data/users/leitian/ckpt/multi-doc-5hop_2doc/grpo_5hop_thinking_test_new/ckpt/iter_0000049_hf \
+      --model-path  /data/users/leitian/models/Qwen3-4B-Instruct-2507 \
       --host 0.0.0.0 \
       --port $PORT \
       --tp 1 \
@@ -152,8 +156,8 @@ HAS_NVLINK=1  # B200 8-GPU nodes have NVSwitch
 source "$SLIME_DIR/scripts/models/qwen3-4B-Instruct-2507.sh"
 
 CKPT_ARGS=(
-   --hf-checkpoint /data/users/leitian/ckpt/multi-doc-5hop_2doc/grpo_5hop_thinking_test_new/ckpt/iter_0000049_hf
-   --ref-load /data/users/leitian/ckpt/multi-doc-5hop_2doc/grpo_5hop_thinking_test_new/ckpt/iter_0000049_torch_dist
+   --hf-checkpoint /data/users/leitian/models/Qwen3-4B-Instruct-2507
+   --ref-load /data/users/leitian/models/Qwen3-4B-Instruct-2507-torch-dist
    #--ref-load /data/users/leitian/ckpt/slime-opd-openresearcher/grpo_5hop/ckpt/iter_0000049_torch_dist
    --load $CKPT_DIR
    --save $CKPT_DIR
@@ -165,7 +169,7 @@ ROLLOUT_ARGS=(
    --label-key reward_model
    # OPD: reward_func returns sglang logprob dict (with raw_reward key added).
    # post_process_rewards computes actual training reward; use raw_reward here for rollout-time metrics.
-   --reward-key raw_reward
+   --reward-key reward
    # search_agent.generate builds chat template explicitly; do not also enable dataset-level template.
    --rollout-shuffle
    --num-rollout 3000
@@ -181,7 +185,7 @@ ROLLOUT_ARGS=(
 
 EVAL_ARGS=(
    --eval-interval 25
-   --skip-eval-before-train
+   #--skip-eval-before-train
    --n-samples-per-eval-prompt 1
    --custom-eval-rollout-log-function-path search_r1_rollout_log.log_eval_rollout
    --eval-prompt-data "$EVAL_DATASET_NAME" "$EVAL_DATA"
@@ -189,6 +193,7 @@ EVAL_ARGS=(
    --eval-label-key reward_model
    # Eval uses raw_reward (0/1 EM) from reward dict.
    --eval-reward-key raw_reward
+   --eval-max-response-len 8192
 )
 
 PERF_ARGS=(
@@ -207,24 +212,30 @@ PERF_ARGS=(
 
 GRPO_ARGS=(
    --advantage-estimator grpo
-   --normalize-advantages
    --use-opd
    --opd-type sglang
    --opd-mode split_alpha
    --opd-tool-kl-alpha ${OPD_TOOL_KL_ALPHA}
    --opd-split-alpha-top-p ${OPD_SPLIT_ALPHA_TOP_P}
+   --opd-entropy-top-p ${OPD_ENTROPY_TOP_P}
+   --opd-reverse-kl-clip ${OPD_REVERSE_KL_CLIP}
    --opd-kl-coef 1.0
+   # --opd-advantage-group-normalization
    --kl-loss-coef 0.00
    --kl-loss-type low_var_kl
    --entropy-coef 0.00
    --eps-clip 0.2
-   --eps-clip-high 0.28
+   --eps-clip-high 0.2
    --calculate-per-token-loss
    # Enable TIS (off-policy importance sampling correction)
    --use-tis
 )
 if [ "$OPD_USE_ANSWER_KL" = "true" ]; then
   GRPO_ARGS+=( --opd-use-answer-kl --opd-answer-kl-alpha "${OPD_ANSWER_KL_ALPHA}" )
+fi
+# Entropy top-p filter requires rollout entropy to be computed.
+if awk "BEGIN {exit !($OPD_ENTROPY_TOP_P < 1.0)}"; then
+  GRPO_ARGS+=( --use-rollout-entropy )
 fi
 
 OPTIMIZER_ARGS=(
@@ -269,7 +280,7 @@ CUSTOM_ARGS=(
    # Teacher sees: rendered_prompt + "\n\nHint: {hop_chain}\n\n" + student response tokens.
    # Token alignment: hint is inserted before <|im_start|>assistant\n so tail resp_len tokens match.
    --search-r1-use-hint
-   --search-r1-inject-source-docs
+   #--search-r1-inject-source-docs
    # Base teacher RM URL; reward_func will also try PORT+1 for load-balancing.
    --rm-url http://$TEACHER_IP:$TEACHER_PORT_0/generate
    # TIS configuration (see examples/train_infer_mismatch_helper/mis.yaml)
@@ -334,4 +345,4 @@ ray job submit --address="http://127.0.0.1:8265" \
    ${SGLANG_ARGS[@]} \
    ${MISC_ARGS[@]} \
    ${CUSTOM_ARGS[@]} \
-   --search-r1-max-turns 20
+   --search-r1-max-turns 40

@@ -199,9 +199,12 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
             sample.rollout_log_probs = []
         sample.rollout_log_probs += new_response_log_probs
 
-    if "routed_experts" in output["meta_info"]:
+    routed_experts_b64 = output["meta_info"].get("routed_experts")
+    # SGLang encodes a missing capture as an empty list `[]` rather than None,
+    # so a presence check on the key alone is not enough.
+    if isinstance(routed_experts_b64, str) and routed_experts_b64:
         sample.rollout_routed_experts = np.frombuffer(
-            pybase64.b64decode(output["meta_info"]["routed_experts"].encode("ascii")),
+            pybase64.b64decode(routed_experts_b64.encode("ascii")),
             dtype=np.int32,
         ).reshape(
             len(sample.tokens) - 1,

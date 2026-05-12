@@ -1,20 +1,20 @@
 #!/bin/bash
 
-# Search-R1 + On-Policy Distillation (split-alpha OPD, self-distillation):
-#   Same as qwen4b_openresearcher_opd.sh but with --opd-zero-positive-advantage:
-#   positive samples (reward==1) get GRPO advantage zeroed; OPD KL penalty is kept.
-#   Teacher = SearchAgent-8B-hq (frozen reference), Student = SearchAgent-8B-hq (trained)
+# Search-R1 with Turn-Value-Scale Credit Assignment:
+#   V(S_k) = mean log P(gold_answer | prefix_k) scored by teacher endpoint(s).
+#   Turn advantage pipeline: value_scale
+#     value_scale: A_{g,t} = A_g * exp(alpha*A_g*V(s_{t+1})) / mean(exp(alpha*A_g*V(s_{t+1})))
+#   Unlike the removed delta_V outcome-scaling path, value_scale
+#   uses the absolute value V(s_{k+1}) directly as the turn credit signal.
+#   Positive samples (A_g > 0): turns resulting in high-value states get more credit.
+#   Negative samples (A_g < 0): turns resulting in low-value states get more blame.
+#   mean(A_{g,t}) = A_g — mean-preserving redistribution of GRPO advantage.
 # 8x B200 (192 GB each) GPU layout:
-#   GPU 0-1    →  Teacher sglang servers (SearchAgent-8B-hq, TP=1 each, ref weights)
-#   GPU 2-7    →  Student training + rollout colocated (SearchAgent-8B-hq, TP=2, DP=3)
+#   GPU 0-1    →  Teacher sglang servers (TP=1 each, for V(S_k) scoring)
+#   GPU 2-7    →  Student training + rollout colocated (TP=2, DP=3)
 #
 # Run inside the training pod (slimerl/slime:v0.2.1).
-# PVC mounted at /data; user data under /data/users/leitian with:
-#   /data/users/leitian/models/{SearchAgent-8B-hq, SearchAgent-8B-hq_torch_dist, Qwen3-32B-AWorld}
-#
 # The retrieval server runs on a remote machine. Set RETRIEVAL_URL env var.
-#
-# Usage: bash examples/search-r1/train/researcher/qwen8b_openresearcher_opd.sh
 
 set -ex
 cd /root/slime
@@ -32,22 +32,30 @@ fuser -k ${TEACHER_PORT:-13149}/tcp 2>/dev/null || true
 rm -rf /tmp/ray*
 
 # ── Remote retrieval server ───────────────────────────────────────────────────
-export RETRIEVAL_URL="http://localhost:8000/"
+normalize_search_base_url() {
+  local u="$1"
+  u="${u%/}"
+  u="${u%/search}"
+  u="${u%/retrieve}"
+  echo "${u}/"
+}
+
+export RETRIEVAL_URL="${RETRIEVAL_URL:-http://localhost:8000/}"
+export RETRIEVAL_URL="$(normalize_search_base_url "${RETRIEVAL_URL}")"
+export RETRIEVAL_URL_EVAL="${RETRIEVAL_URL_EVAL:-http://localhost:18000/}"
+export RETRIEVAL_URL_EVAL="$(normalize_search_base_url "${RETRIEVAL_URL_EVAL}")"
 
 # Multi-hop JSONL: inject first N hop_chain steps (0=off).
 : "${SEARCH_R1_HOP_CHAIN_STEPS:=0}"
 
-TASK_NAME="${TASK_NAME:-4B_base_opd_5hop_zero_positive_topp0.9}"
-PROJECT_NAME="slime-opd-openresearcher"
-MODEL_DIR=${MODEL_DIR:-/data/users/leitian/models}
-DATA_DIR=${DATA_DIR:-/data/users/leitian}
-PROMPT_DATA=${PROMPT_DATA:-/root/slime/data/synthetic/hop/5hop_jf_split/openresearcher_split/train.jsonl}
+TASK_NAME="${TASK_NAME:-value_scale}"
+PROJECT_NAME="4b_turn_loss"
+PROMPT_DATA=${PROMPT_DATA:-/root/slime/data/synthetic/multi-doc/5hop_1docs_pass_train.jsonl}
 EXP_DIR_BASE=${EXP_DIR_BASE:-/data/users/leitian/ckpt/${PROJECT_NAME}/${TASK_NAME}}
 CKPT_DIR=${CKPT_DIR:-$EXP_DIR_BASE/ckpt}
 ROLLOUT_JSONL_DIR=${ROLLOUT_JSONL_DIR:-$EXP_DIR_BASE/rollout}
 EVAL_DATASET_NAME=${EVAL_DATASET_NAME:-5hop_test}
-EVAL_DATA=${EVAL_DATA:-/root/slime/data/synthetic/hop/5hop_jf_split/openresearcher_split/test.jsonl}
-
+EVAL_DATA=${EVAL_DATA:-/root/slime/data/test/browsecomp_plus_qa_openresearcher.jsonl}
 MEGATRON_LM=${MEGATRON_LM:-/root/Megatron-LM}
 SLIME_DIR=${SLIME_DIR:-/root/slime}
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
@@ -62,20 +70,16 @@ if [ ! -f "$EVAL_DATA" ]; then
   exit 1
 fi
 
-# Teacher-side hint controls: use hop_chain from data as hint (set in search_agent/_core.py).
-# Disabling ref_gt so the teacher sees hop_chain hint instead of the reference answer string.
-OPD_TEACHER_USE_REF_GT=${OPD_TEACHER_USE_REF_GT:-false}
-OPD_TEACHER_REF_GT_FIELD=${OPD_TEACHER_REF_GT_FIELD:-ground_truth}
-# OPD split-alpha weights:
-#   tool alpha   = OPD_TOOL_KL_ALPHA
-#   answer alpha = OPD_ANSWER_KL_ALPHA (only when OPD_USE_ANSWER_KL=true)
-#   other alpha  = 1 - tool - answer (or 1 - tool when answer disabled)
-OPD_TOOL_KL_ALPHA=${OPD_TOOL_KL_ALPHA:-0.5}
-OPD_ANSWER_KL_ALPHA=${OPD_ANSWER_KL_ALPHA:-0.3}
-# Set to true to treat <answer>...</answer> as separate KL term; false = merge into non-tool
-OPD_USE_ANSWER_KL=${OPD_USE_ANSWER_KL:-false}
+# ── Turn-Value-Scale settings ─────────────────────────────────────────────────
+# Uses V(s_{t+1}) directly (not delta_V) as the softmax logit for credit redistribution.
+# alpha_pos / alpha_neg control concentration strength for positive/negative samples.
+SEARCH_R1_TURN_REWARD_ALPHA=${SEARCH_R1_TURN_REWARD_ALPHA:-1.0}
+SEARCH_R1_TURN_REWARD_GT_FIELD=${SEARCH_R1_TURN_REWARD_GT_FIELD:-ground_truth}
+SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA=${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA:-3.0}
+SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_POS=${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_POS:-6.0}
+SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_NEG=${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_NEG:-9.0}
 
-# ── Teacher sglang servers (Qwen3-32B-AWorld on GPU 0 and 1) ─────────────────
+# ── Teacher sglang servers (GPU 0 and 1, for V(S_k) scoring) ─────────────────
 TEACHER_IP="127.0.0.1"
 TEACHER_PORT_0=13149
 TEACHER_PORT_1=13150
@@ -95,10 +99,9 @@ for IDX in 0 1; do
     echo "Killing teacher port $PORT pids: $pids"
     kill -9 $pids || true
   fi
-
-  echo "Starting teacher server $IDX (SearchAgent-8B-hq, TP=1 on GPU $IDX, port $PORT)..."
+  echo "Starting teacher server $IDX (TP=1 on GPU $IDX, port $PORT)..."
   CUDA_VISIBLE_DEVICES=$IDX python3 -m sglang.launch_server \
-      --model-path $MODEL_DIR/Qwen3-4B-Instruct-2507 \
+      --model-path /data/users/leitian/ckpt/multi-doc-5hop_1doc/grpo_5hop_1doc_baseline/ckpt/iter_0000099_hf \
       --host 0.0.0.0 \
       --port $PORT \
       --tp 1 \
@@ -132,34 +135,28 @@ export PYTHONBUFFERED=16
 HAS_NVLINK=1  # B200 8-GPU nodes have NVSwitch
 
 source "$SLIME_DIR/scripts/models/qwen3-4B-Instruct-2507.sh"
-
 CKPT_ARGS=(
-   #--hf-checkpoint $MODEL_DIR/Qwen3-4B-Thinking-2507
-   #--ref-load $MODEL_DIR/Qwen3-4B-Thinking-2507_torch_dist
-   --hf-checkpoint $MODEL_DIR/Qwen3-4B-Instruct-2507
-   --ref-load $MODEL_DIR/Qwen3-4B-Instruct-2507-torch-dist
+   --hf-checkpoint /data/users/leitian/ckpt/multi-doc-5hop_1doc/grpo_5hop_1doc_baseline/ckpt/iter_0000099_hf
+   --ref-load /data/users/leitian/ckpt/multi-doc-5hop_1doc/grpo_5hop_1doc_baseline/ckpt/iter_0000099_torch_dist
    --load $CKPT_DIR
    --save $CKPT_DIR
    --save-interval 50
 )
+
 ROLLOUT_ARGS=(
    --prompt-data $PROMPT_DATA
    --input-key prompt
    --label-key reward_model
-   # OPD: reward_func returns sglang logprob dict (with raw_reward key added).
-   # post_process_rewards computes actual training reward; use raw_reward here for rollout-time metrics.
-   --reward-key raw_reward
-   # search_agent.generate builds chat template explicitly; do not also enable dataset-level template.
+   --reward-key reward
    --rollout-shuffle
    --num-rollout 3000
-   --rollout-batch-size 32
+   --rollout-batch-size 36
    --n-samples-per-prompt 8
-   --rollout-max-response-len 4096
+   --rollout-max-response-len 8192
    --rollout-max-context-len 48000
    --rollout-temperature 1.0
-   --rollout-top-p 0.9
    --rollout-jsonl-dir "$ROLLOUT_JSONL_DIR"
-   --global-batch-size 48
+   --global-batch-size 96
    --balance-data
 )
 
@@ -171,8 +168,8 @@ EVAL_ARGS=(
    --eval-prompt-data "$EVAL_DATASET_NAME" "$EVAL_DATA"
    --eval-input-key prompt
    --eval-label-key reward_model
-   # Eval uses raw_reward (0/1 EM) from reward dict.
    --eval-reward-key raw_reward
+   --eval-max-response-len 8192
 )
 
 PERF_ARGS=(
@@ -191,24 +188,14 @@ PERF_ARGS=(
 
 GRPO_ARGS=(
    --advantage-estimator grpo
-   --normalize-advantages
-   --use-opd
-   --opd-type sglang
-   --opd-mode split_alpha
-   --opd-tool-kl-alpha ${OPD_TOOL_KL_ALPHA}
-   --opd-kl-coef 1.0
    --kl-loss-coef 0.00
    --kl-loss-type low_var_kl
    --entropy-coef 0.00
    --eps-clip 0.2
-   --eps-clip-high 0.28
+   --eps-clip-high 0.2
    --calculate-per-token-loss
-   # Enable TIS (off-policy importance sampling correction)
    --use-tis
 )
-if [ "$OPD_USE_ANSWER_KL" = "true" ]; then
-  GRPO_ARGS+=( --opd-use-answer-kl --opd-answer-kl-alpha "${OPD_ANSWER_KL_ALPHA}" )
-fi
 
 OPTIMIZER_ARGS=(
    --optimizer adam
@@ -242,31 +229,35 @@ MISC_ARGS=(
 
 CUSTOM_ARGS=(
    --custom-generate-function-path search_agent.generate
-   --custom-rm-path search_r1_opd.reward_func
-   --custom-reward-post-process-path search_r1_opd.post_process_rewards
+   --custom-rm-path search_agent.reward_func
+   --custom-reward-post-process-path search_agent.post_process.post_process_rewards
    --custom-rollout-log-function-path search_r1_rollout_log.log_rollout
-   --search-r1-outcome-reward-coef 1.0
-   --search-r1-format-score 0.2
+   --search-r1-outcome-reward-coef 0.0
+   --search-r1-format-score 0.1
    --search-r1-zero-advantage-return-zero
-   --opd-zero-positive-advantage
-   # Use hop_chain from data as teacher hint (written to sample.metadata["hint"] in _core.py).
-   # Teacher sees: rendered_prompt + "\n\nHint: {hop_chain}\n\n" + student response tokens.
-   # Token alignment: hint is inserted before <|im_start|>assistant\n so tail resp_len tokens match.
    --search-r1-use-hint
-   # Base teacher RM URL; reward_func will also try PORT+1 for load-balancing.
    --rm-url http://$TEACHER_IP:$TEACHER_PORT_0/generate
-   # TIS configuration (see examples/train_infer_mismatch_helper/mis.yaml)
-   --custom-config-path examples/train_infer_mismatch_helper/mis.yaml
-   --custom-tis-function-path examples.train_infer_mismatch_helper.mis.compute_mis_weights_with_cp
+   # Turn-level value-scale credit assignment
+   --search-r1-use-turn-reward
+   --search-r1-turn-reward-alpha "${SEARCH_R1_TURN_REWARD_ALPHA}"
+   --search-r1-turn-adv-value-scale
+   --search-r1-turn-adv-value-scale-alpha "${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA}"
+   --search-r1-turn-reward-gt-field "${SEARCH_R1_TURN_REWARD_GT_FIELD}"
 )
+
 if [ "${SEARCH_R1_HOP_CHAIN_STEPS}" -gt 0 ] 2>/dev/null; then
   CUSTOM_ARGS+=(--search-r1-hop-chain-steps "${SEARCH_R1_HOP_CHAIN_STEPS}")
 fi
 
-if [ "$OPD_TEACHER_USE_REF_GT" = "true" ]; then
+if [ -n "${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_POS}" ]; then
   CUSTOM_ARGS+=(
-    --opd-teacher-use-reference-ground-truth
-    --opd-teacher-reference-gt-field "$OPD_TEACHER_REF_GT_FIELD"
+    --search-r1-turn-adv-value-scale-alpha-pos "${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_POS}"
+  )
+fi
+
+if [ -n "${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_NEG}" ]; then
+  CUSTOM_ARGS+=(
+    --search-r1-turn-adv-value-scale-alpha-neg "${SEARCH_R1_TURN_ADV_VALUE_SCALE_ALPHA_NEG}"
   )
 fi
 
@@ -311,4 +302,4 @@ ray job submit --address="http://127.0.0.1:8265" \
    ${SGLANG_ARGS[@]} \
    ${MISC_ARGS[@]} \
    ${CUSTOM_ARGS[@]} \
-   --search-r1-max-turns 20
+   --search-r1-max-turns 40

@@ -6,6 +6,14 @@ import os
 import re
 from typing import Any
 
+import numpy as np
+import pybase64
+
+
+def _sanitize_surrogates(text: str) -> str:
+    """Replace lone surrogates that PyO3/Rust tokenizers cannot encode as UTF-8."""
+    return text.encode('utf-8', errors='surrogatepass').decode('utf-8', errors='replace')
+
 from qa_em_format import em_check
 from slime.rollout.sglang_rollout import GenerateState
 from slime.utils.http_utils import post
@@ -40,18 +48,91 @@ SEMAPHORE = asyncio.Semaphore(256)
 async def _run_llm_step(
     *,
     url: str,
-    prompt_text: str,
+    prompt_text: str | None = None,
+    input_ids: list[int] | None = None,
     sampling_params: dict[str, Any],
     use_logprob: bool,
+    return_routed_experts: bool = False,
 ) -> dict[str, Any]:
-    """Single forward pass. prompt_text is the COMPLETE rendered string."""
-    payload: dict[str, Any] = {
-        "text": prompt_text,
-        "sampling_params": sampling_params,
-    }
+    """Single forward pass using either text or input_ids."""
+    if (prompt_text is None) == (input_ids is None):
+        raise ValueError("Exactly one of prompt_text or input_ids must be provided.")
+
+    payload: dict[str, Any] = {"sampling_params": sampling_params}
+    if input_ids is not None:
+        payload["input_ids"] = input_ids
+    else:
+        payload["text"] = prompt_text
     if use_logprob:
         payload["return_logprob"] = True
+    if return_routed_experts:
+        payload["return_routed_experts"] = True
     return await post(url, payload)
+
+
+def _decode_routed_experts(
+    routed_experts_payload: Any,
+    *,
+    num_layers: int,
+    moe_router_topk: int,
+) -> np.ndarray | None:
+    """Decode routed experts payload from SGLang into int32 array [T, L, K].
+
+    Supports both:
+    - base64-encoded flattened int32 string (documented SGLang format), and
+    - JSON list payloads (flattened or already nested).
+    """
+    if routed_experts_payload is None:
+        return None
+
+    step_size = num_layers * moe_router_topk
+    if step_size <= 0:
+        raise ValueError(
+            f"Invalid MoE shape for routed experts: num_layers={num_layers}, moe_router_topk={moe_router_topk}."
+        )
+
+    if isinstance(routed_experts_payload, str):
+        if not routed_experts_payload:
+            return None
+        flat = np.frombuffer(
+            pybase64.b64decode(routed_experts_payload.encode("ascii")),
+            dtype=np.int32,
+        )
+    elif isinstance(routed_experts_payload, list):
+        if len(routed_experts_payload) == 0:
+            return None
+        arr = np.asarray(routed_experts_payload, dtype=np.int32)
+        if arr.ndim == 3:
+            if arr.shape[1] != num_layers or arr.shape[2] != moe_router_topk:
+                raise ValueError(
+                    "Invalid routed_experts nested shape from rollout response: "
+                    f"shape={arr.shape}, expected=(*, {num_layers}, {moe_router_topk})."
+                )
+            return arr
+        flat = arr.reshape(-1)
+    else:
+        return None
+
+    if flat.size % step_size != 0:
+        raise ValueError(
+            "Invalid routed_experts payload shape from rollout response: "
+            f"size={flat.size}, step_size={step_size}."
+        )
+    return flat.reshape(flat.size // step_size, num_layers, moe_router_topk)
+
+
+def _extract_routed_experts_payload(output: dict[str, Any]) -> Any:
+    """Extract routed-experts payload across compatible response schemas."""
+    meta_info = output.get("meta_info") if isinstance(output, dict) else None
+    if isinstance(meta_info, dict):
+        for key in ("routed_experts", "output_routed_experts"):
+            if key in meta_info:
+                return meta_info.get(key)
+    if isinstance(output, dict):
+        for key in ("routed_experts", "output_routed_experts"):
+            if key in output:
+                return output.get(key)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -123,14 +204,27 @@ def _write_trajectory_metadata(
     sample.metadata["has_answer"] = has_answer
 
     no_tool_calls = stats.num_tool_turns == 0
-    zero_advantage = (
-        (not has_answer)
-        or (stats.abnormal_parallel_tool_call_steps > 0)
-        or (stats.repeated_query_count > 0)
-        or stats.had_url_not_found_error
-        or stats.had_navigation_error
-    )
-    sample.metadata["zero_advantage"] = zero_advantage
+    error_case_reasons: list[str] = []
+    if no_tool_calls:
+        error_case_reasons.append("no_tool_calls")
+    if not has_answer:
+        error_case_reasons.append("missing_answer")
+    if exceeded_limit:
+        error_case_reasons.append("exceeded_search_step_limit")
+    if stats.abnormal_parallel_tool_call_steps > 0:
+        error_case_reasons.append("abnormal_parallel_tool_calls")
+    if stats.repeated_query_count > 0:
+        error_case_reasons.append("repeated_query")
+    if stats.had_url_not_found_error:
+        error_case_reasons.append("url_not_found")
+    if stats.had_navigation_error:
+        error_case_reasons.append("navigation_error")
+
+    error_case = len(error_case_reasons) > 0
+    sample.metadata["error_case"] = error_case
+    sample.metadata["error_case_reasons"] = error_case_reasons
+    # Backward-compatible alias: zero_advantage now follows error_case.
+    sample.metadata["zero_advantage"] = error_case
     sample.metadata["no_tool_calls"] = no_tool_calls
     sample.metadata["had_url_not_found_error"] = stats.had_url_not_found_error
     sample.metadata["had_navigation_error"] = stats.had_navigation_error
@@ -197,7 +291,11 @@ async def generate(
     )
 
     max_turns = getattr(args, "search_r1_max_turns", 10) or 10
+    per_step_timeout = float(getattr(args, "search_r1_per_step_timeout_secs", 0) or 0)
     use_logprob = True
+    use_rollout_routing_replay = bool(getattr(args, "use_rollout_routing_replay", False))
+    rollout_routed_experts = None
+    routed_payload_debug: list[tuple[int, str, int | None]] = []
 
     response_token_ids: list[int] = []
     loss_mask: list[int] = []
@@ -249,14 +347,36 @@ async def generate(
             available_new_tokens,
         )
 
-        output = await _run_llm_step(
-            url=url,
-            # Keep rollout context append-only (prompt + exact emitted deltas)
-            # so training-side replay sees the same token history.
-            prompt_text=prompt_text + response_text,
-            sampling_params=current_sp,
-            use_logprob=use_logprob,
-        )
+        if use_rollout_routing_replay:
+            # R3 path: use token-based requests, matching the built-in rollout
+            # implementation and avoiding detokenization-side metadata drops.
+            _llm_coro = _run_llm_step(
+                url=url,
+                input_ids=prompt_token_ids + response_token_ids,
+                sampling_params=current_sp,
+                use_logprob=use_logprob,
+                return_routed_experts=True,
+            )
+        else:
+            _llm_coro = _run_llm_step(
+                url=url,
+                # Keep rollout context append-only (prompt + exact emitted deltas)
+                # so training-side replay sees the same token history.
+                prompt_text=prompt_text + response_text,
+                sampling_params=current_sp,
+                use_logprob=use_logprob,
+                return_routed_experts=False,
+            )
+        try:
+            output = await (
+                asyncio.wait_for(_llm_coro, timeout=per_step_timeout)
+                if per_step_timeout > 0 else _llm_coro
+            )
+        except asyncio.TimeoutError:
+            print(f"[generate] LLM step timed out after {per_step_timeout}s at turn {_turn_idx}, forcing truncation.")
+            if response_token_ids:
+                stats.forced_truncate = True
+            break
 
         if output["meta_info"]["finish_reason"]["type"] == "abort":
             # If previous turns already produced tokens (context overflow mid-trajectory),
@@ -267,6 +387,38 @@ async def generate(
             if response_token_ids:
                 stats.forced_truncate = True
             break
+
+        if use_rollout_routing_replay:
+            routed_experts_b64 = _extract_routed_experts_payload(output)
+            num_layers = int(args.num_layers)
+            moe_router_topk = int(args.moe_router_topk)
+            decoded_routed_experts = _decode_routed_experts(
+                routed_experts_b64,
+                num_layers=num_layers,
+                moe_router_topk=moe_router_topk,
+            )
+            # Some backends may return empty payloads at early turns; a later turn may
+            # still return the full cumulative routing trace.
+            if decoded_routed_experts is None:
+                payload_len = (
+                    len(routed_experts_b64)
+                    if isinstance(routed_experts_b64, (str, list))
+                    else None
+                )
+                routed_payload_debug.append((_turn_idx, type(routed_experts_b64).__name__, payload_len))
+                print(
+                    "[generate] meta_info.routed_experts is empty or unsupported "
+                    f"at turn {_turn_idx} (type={type(routed_experts_b64).__name__}, len={payload_len}); "
+                    "skipping this turn's routing update."
+                )
+                if _turn_idx == 0:
+                    print(
+                        "[generate] debug routed_experts missing: "
+                        f"top_level_keys={list(output.keys())}, "
+                        f"meta_info_keys={list(output.get('meta_info', {}).keys())}"
+                    )
+            else:
+                rollout_routed_experts = decoded_routed_experts
 
         raw_cur = output["text"]
 
@@ -311,12 +463,21 @@ async def generate(
         _update_turn_stats(stats, cur_response_clean, tool_name=tool_name)
 
         execute_args = tool_args if isinstance(tool_args, dict) else {}
-        async with SEMAPHORE:
-            obs_content = await browser_session.execute_tool_call((tool_name or "").lower(), execute_args)
+        try:
+            async with SEMAPHORE:
+                _tool_coro = browser_session.execute_tool_call((tool_name or "").lower(), execute_args)
+                obs_content = await (
+                    asyncio.wait_for(_tool_coro, timeout=per_step_timeout)
+                    if per_step_timeout > 0 else _tool_coro
+                )
+        except asyncio.TimeoutError:
+            print(f"[generate] Tool call '{tool_name}' timed out after {per_step_timeout}s at turn {_turn_idx}, forcing truncation.")
+            stats.forced_truncate = True
+            break
         stats.had_url_not_found_error = stats.had_url_not_found_error or bool(browser_session.had_url_not_found_error)
         stats.had_navigation_error = stats.had_navigation_error or bool(browser_session.had_navigation_error)
 
-        obs_delta = render_tool_response_delta(obs_content)
+        obs_delta = _sanitize_surrogates(render_tool_response_delta(obs_content))
         obs_token_ids = tokenizer(obs_delta, add_special_tokens=False)["input_ids"]
 
         response_text += obs_delta
@@ -389,6 +550,19 @@ async def generate(
         # Keep zero-length responses represented as [] instead of None so
         # downstream response-aligned processing remains shape-safe.
         sample.rollout_log_probs = rollout_log_probs if rollout_log_probs is not None else []
+
+    if use_rollout_routing_replay:
+        if rollout_routed_experts is None:
+            raise ValueError(
+                "rollout_routed_experts is missing in custom generate while "
+                "use_rollout_routing_replay is enabled. This usually means the rollout "
+                "backend did not return usable meta_info.routed_experts (for example [] on every turn). "
+                f"debug_payloads={routed_payload_debug}. "
+                "Please disable --use-rollout-routing-replay or upgrade/fix the "
+                "SGLang backend to return routed experts. "
+                "--use-routing-replay is optional and independent from R3."
+            )
+        sample.rollout_routed_experts = rollout_routed_experts
 
     finish_type = sample.metadata["finish_reason"]
     if stats.forced_truncate:

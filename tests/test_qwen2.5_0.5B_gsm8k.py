@@ -63,7 +63,7 @@ def execute():
         "--kl-loss-type low_var_kl "
         "--entropy-coef 0.00 "
         "--eps-clip 0.2 "
-        "--eps-clip-high 0.28 "
+        "--eps-clip-high 0.2 "
     )
 
     optimizer_args = (

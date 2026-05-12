@@ -53,7 +53,7 @@ def execute():
         "--kl-coef 0.00 "
         "--entropy-coef 0.00 "
         "--eps-clip 0.2 "
-        "--eps-clip-high 0.28 "
+        "--eps-clip-high 0.2 "
     )
 
     optimizer_args = (

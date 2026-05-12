@@ -1,5 +1,5 @@
 import logging
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientSession, ClientTimeout, TCPConnector
 from typing import AsyncIterator, Any, List, Union
 import time,json,html
 import asyncio
@@ -29,6 +29,22 @@ from urllib.parse import urlsplit
 
 
 logger = logging.getLogger(__name__)
+
+_SHARED_CONNECTOR: TCPConnector | None = None
+_SHARED_SESSION: ClientSession | None = None
+
+
+def _get_shared_session() -> ClientSession:
+    global _SHARED_CONNECTOR, _SHARED_SESSION
+    if _SHARED_SESSION is None:
+        _SHARED_CONNECTOR = TCPConnector(limit=512)
+        _SHARED_SESSION = ClientSession(
+            connector=_SHARED_CONNECTOR,
+            connector_owner=False,
+            timeout=ClientTimeout(total=60),
+        )
+    return _SHARED_SESSION
+
 
 def sanitize_dict_keys(d):
     """Remove None keys from dictionary."""
@@ -108,8 +124,7 @@ class BrowserTool(SimpleBrowserTool):
             return page
 
         try:
-            async with ClientSession() as session:
-                page = await backend.fetch(url, session=session)
+            page = await backend.fetch(url, session=_get_shared_session())
             return page
         except Exception as e:
             msg = maybe_truncate(str(e))
@@ -544,24 +559,23 @@ class SearchAgentBrowserSession:
             return None, None, False
 
         try:
-            async with ClientSession() as session:
-                data = await self.backend._post(session, "/get_content", {"url": url})
-                if isinstance(data, dict) and data.get("__endpoint__") == "/get_content":
-                    http_status = data.get("__http_status__")
-                    if http_status == 404:
-                        detail = str(data.get("content", "")).strip().lower()
-                        if (
-                            "404 not found" in detail
-                            or "route not found" in detail
-                            or "not found" == detail
-                        ):
-                            self.get_content_supported = False
-                            return None, None, False
-                detail = str(data.get("content", "")).strip() if isinstance(data, dict) else ""
-                is_404 = detail.startswith("URL not found in corpus:")
-                self.get_content_supported = True
-                if is_404:
-                    return str(data.get("title", f"Doc {url or 'N/A'}")), [detail], True
+            data = await self.backend._post(_get_shared_session(), "/get_content", {"url": url})
+            if isinstance(data, dict) and data.get("__endpoint__") == "/get_content":
+                http_status = data.get("__http_status__")
+                if http_status == 404:
+                    detail = str(data.get("content", "")).strip().lower()
+                    if (
+                        "404 not found" in detail
+                        or "route not found" in detail
+                        or "not found" == detail
+                    ):
+                        self.get_content_supported = False
+                        return None, None, False
+            detail = str(data.get("content", "")).strip() if isinstance(data, dict) else ""
+            is_404 = detail.startswith("URL not found in corpus:")
+            self.get_content_supported = True
+            if is_404:
+                return str(data.get("title", f"Doc {url or 'N/A'}")), [detail], True
         except Exception:
             return None, None, False
 
@@ -587,15 +601,13 @@ class SearchAgentBrowserSession:
         request_topn = topn if topn is not None else self.topk
         request_topn = max(1, int(request_topn))
         payload = {"query": query, "topn": request_topn}
-        timeout_obj = ClientTimeout(total=60)
         normalized: list[dict[str, str]] = []
 
-        async with ClientSession() as session:
-            try:
-                data = await self.backend._post(session, "/search", payload)
-                results = data.get("results", []) if isinstance(data, dict) else []
-            except Exception:
-                results = []
+        try:
+            data = await self.backend._post(_get_shared_session(), "/search", payload)
+            results = data.get("results", []) if isinstance(data, dict) else []
+        except Exception:
+            results = []
 
         if results:
             results = results[:request_topn]
@@ -609,8 +621,8 @@ class SearchAgentBrowserSession:
             return normalized
 
         candidate_urls = self._candidate_search_urls(self.search_url)
-        async with ClientSession(timeout=timeout_obj) as session:
-            for candidate_url in candidate_urls:
+        session = _get_shared_session()
+        for candidate_url in candidate_urls:
                 try:
                     async with session.post(candidate_url, json=payload) as resp:
                         if resp.status != 200:
@@ -809,9 +821,16 @@ class SearchAgentBrowserSession:
             topn = self._to_int(args.get("topn", self.topk), self.topk)
             return await self.search(str(args.get("query", "")).strip(), topn=max(1, topn))
         if normalized_name in ("browser.open", "open"):
+            # `url` is no longer accepted: closed corpus, ID-only.
+            if args.get("url"):
+                self.had_url_not_found_error = True
+                return (
+                    "ERROR: browser.open does not accept `url`. This is a closed corpus; "
+                    "use `id=N` where N is a result index from the most recent browser.search results."
+                )
             result = await self.open(
                 id_value=args.get("id", -1),
-                url=args.get("url", None),
+                url=None,
                 cursor=self._to_int(args.get("cursor", -1), -1),
                 loc=self._to_int(args.get("loc", -1), -1),
                 num_lines=self._to_int(args.get("num_lines", -1), -1),
@@ -820,7 +839,14 @@ class SearchAgentBrowserSession:
                 self.had_navigation_error = True
             return result
         if normalized_name in ("browser.find", "find"):
-            return await self.find(str(args.get("pattern", "")), url=args.get("url") or None)
+            # `url` is no longer accepted: find operates on the current page.
+            if args.get("url"):
+                self.had_url_not_found_error = True
+                return (
+                    "ERROR: browser.find does not accept `url`. Call browser.open(id=N) first to load "
+                    "a document, then call browser.find(pattern=...) which searches the current page."
+                )
+            return await self.find(str(args.get("pattern", "")), url=None)
         return (
             f"Unknown tool '{tool_name}'. Supported tools in this agent: "
             "browser.search, browser.open, browser.find."

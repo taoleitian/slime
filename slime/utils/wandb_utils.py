@@ -157,6 +157,12 @@ def _init_wandb_common():
     # Rollout-side auxiliary metrics may be logged outside `rollout/*`.
     wandb.define_metric("reward/*", step_metric="rollout/step")
     wandb.define_metric("tool_calls/*", step_metric="rollout/step")
+    wandb.define_metric("advantage/*", step_metric="rollout/step")
+    wandb.define_metric("adv_weight/*", step_metric="rollout/step")
+    wandb.define_metric("value/*", step_metric="rollout/step")
+    wandb.define_metric("value/all/*", step_metric="rollout/step")
+    wandb.define_metric("value/positive/*", step_metric="rollout/step")
+    wandb.define_metric("value/negative/*", step_metric="rollout/step")
     wandb.define_metric("opd/*", step_metric="rollout/step")
     wandb.define_metric("logps/*", step_metric="rollout/step")
     wandb.define_metric("multi_turn/*", step_metric="rollout/step")

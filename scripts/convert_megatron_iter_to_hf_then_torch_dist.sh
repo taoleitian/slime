@@ -24,9 +24,9 @@ SLIME_DIR="${SLIME_DIR:-${REPO_DIR}}"
 
 export MEGATRON_PATH="${MEGATRON_PATH:-/root/Megatron-LM}"
 NPROC="${NPROC:-8}"
-root_input_path="/data/users/leitian/ckpt/multi-doc-5hop_2doc/grpo_5hop_thinking_test_new/ckpt"
+root_input_path="/data/users/leitian/ckpt/4b_bcplus/self_k2_beta0.9_turn0.2_final4.0/ckpt/iter_0000349_hf"
 # Step 1: Megatron iter (torch_dist)
-INPUT_ITER="${INPUT_ITER:-${root_input_path}/iter_0000449}"
+INPUT_ITER="${INPUT_ITER:-${root_input_path}/iter_0000349}"
 ORIGIN_HF_DIR="${ORIGIN_HF_DIR:-/data/users/leitian/models/Qwen3-4B-Thinking-2507}"
 OUTPUT_HF_DIR="${OUTPUT_HF_DIR:-${INPUT_ITER}_hf}"
 OUT_TORCH_DIST="${OUT_TORCH_DIST:-${INPUT_ITER}_torch_dist}"

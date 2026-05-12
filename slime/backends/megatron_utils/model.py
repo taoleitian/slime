@@ -29,6 +29,11 @@ from .checkpoint import load_checkpoint, save_checkpoint
 from .data import DataIterator, get_batch
 from .loss import loss_function
 from .model_provider import get_model_provider_func, wrap_model_provider_with_freeze
+from .router_shift import (
+    extract_current_router_shift_tensors,
+    start_router_shift_capture,
+    stop_router_shift_capture,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +188,10 @@ def forward_only(
         dict[str, list[torch.Tensor]]: Aggregated outputs keyed by ``store_prefix + key``.
     """
 
+    collect_router_shift_metrics = bool(forward_data_kwargs.pop("collect_router_shift_metrics", False))
+    if collect_router_shift_metrics and mpu.get_pipeline_model_parallel_world_size() != 1:
+        raise RuntimeError("Router shift metrics currently require pipeline-model-parallel-size == 1.")
+
     # reset data iterator
     for iterator in data_iterator:
         iterator.reset()
@@ -225,26 +234,36 @@ def forward_only(
         packed_seq_params = batch["packed_seq_params"]
         total_lengths = batch["total_lengths"]
         response_lengths = batch["response_lengths"]
-        output_tensor = model(
-            input_ids=tokens,
-            position_ids=None,
-            attention_mask=None,
-            labels=None,
-            packed_seq_params=packed_seq_params,
-            loss_mask=batch["full_loss_masks"],
-            **(batch["multimodal_train_inputs"] if batch["multimodal_train_inputs"] is not None else {}),
-        )
+        router_shift_capture = None
+        if collect_router_shift_metrics:
+            start_router_shift_capture("old")
+        try:
+            output_tensor = model(
+                input_ids=tokens,
+                position_ids=None,
+                attention_mask=None,
+                labels=None,
+                packed_seq_params=packed_seq_params,
+                loss_mask=batch["full_loss_masks"],
+                **(batch["multimodal_train_inputs"] if batch["multimodal_train_inputs"] is not None else {}),
+            )
+        finally:
+            if collect_router_shift_metrics:
+                router_shift_capture = stop_router_shift_capture()
 
-        return output_tensor, partial(
-            f,
-            args=args,
-            unconcat_tokens=unconcat_tokens,
-            total_lengths=total_lengths,
-            response_lengths=response_lengths,
-            with_entropy=args.use_rollout_entropy,
-            max_seq_lens=batch.get("max_seq_lens", None),
+        callback_kwargs = {
+            "args": args,
+            "unconcat_tokens": unconcat_tokens,
+            "total_lengths": total_lengths,
+            "response_lengths": response_lengths,
+            "with_entropy": args.use_rollout_entropy,
+            "max_seq_lens": batch.get("max_seq_lens", None),
             **forward_data_kwargs,
-        )
+        }
+        if collect_router_shift_metrics:
+            callback_kwargs["router_shift_capture"] = router_shift_capture
+
+        return output_tensor, partial(f, **callback_kwargs)
 
     # Turn on evaluation mode which disables dropout.
     for model_module in model:
@@ -357,29 +376,40 @@ def train_one_step(
         """
 
         # Get the batch.
+        batch_keys = [
+            "tokens",
+            "multimodal_train_inputs",
+            "packed_seq_params",
+            "total_lengths",
+            "response_lengths",
+            "loss_masks",
+            "log_probs",
+            "ref_log_probs",
+            "values",
+            "advantages",
+            "returns",
+            "rollout_log_probs",
+            "max_seq_lens",
+            "teacher_log_probs",
+            "teacher_topk_ids",
+            "teacher_topk_logprobs",
+            "teacher_topk_probs",
+            "opd_tool_call_masks",
+            "success_mask",
+        ]
+        collect_router_shift_metrics = (
+            args.loss_type == "policy_loss" and getattr(args, "enable_router_shift_metrics", False)
+        )
+        if collect_router_shift_metrics:
+            if mpu.get_pipeline_model_parallel_world_size() != 1:
+                raise RuntimeError("Router shift metrics currently require pipeline-model-parallel-size == 1.")
+            if return_schedule_plan:
+                raise RuntimeError("Router shift metrics are not supported with combined schedule-plan training.")
+            batch_keys.extend(["old_router_topk_indices", "old_router_topk_logprobs"])
+
         batch = get_batch(
             data_iterator,
-            [
-                "tokens",
-                "multimodal_train_inputs",
-                "packed_seq_params",
-                "total_lengths",
-                "response_lengths",
-                "loss_masks",
-                "log_probs",
-                "ref_log_probs",
-                "values",
-                "advantages",
-                "returns",
-                "rollout_log_probs",
-                "max_seq_lens",
-                "teacher_log_probs",
-                "teacher_topk_ids",
-                "teacher_topk_logprobs",
-                "teacher_topk_probs",
-                "opd_tool_call_masks",
-                "success_mask",
-            ],
+            batch_keys,
             args.data_pad_size_multiplier,
             args.qkv_format,
         )
@@ -388,33 +418,52 @@ def train_one_step(
             old_stage = os.environ["ROUTING_REPLAY_STAGE"]
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
 
-        if return_schedule_plan:
-            assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
-            output_tensor = model.build_schedule_plan(
-                input_ids=batch["tokens"],
-                position_ids=None,
-                attention_mask=None,
-                labels=None,
-                packed_seq_params=batch["packed_seq_params"],
-                loss_mask=batch["full_loss_masks"],
+        router_shift_capture = None
+        if collect_router_shift_metrics:
+            start_router_shift_capture("current")
+
+        try:
+            if return_schedule_plan:
+                assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
+                output_tensor = model.build_schedule_plan(
+                    input_ids=batch["tokens"],
+                    position_ids=None,
+                    attention_mask=None,
+                    labels=None,
+                    packed_seq_params=batch["packed_seq_params"],
+                    loss_mask=batch["full_loss_masks"],
+                )
+            else:
+                forward_kwargs = {
+                    "input_ids": batch["tokens"],
+                    "position_ids": None,
+                    "attention_mask": None,
+                    "labels": None,
+                    "packed_seq_params": batch["packed_seq_params"],
+                    "loss_mask": batch["full_loss_masks"],
+                }
+
+                if args.enable_mtp_training:
+                    forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}
+
+                if batch["multimodal_train_inputs"] is not None:
+                    forward_kwargs.update(batch["multimodal_train_inputs"])
+
+                output_tensor = model(**forward_kwargs)
+        finally:
+            if collect_router_shift_metrics:
+                router_shift_capture = stop_router_shift_capture()
+
+        if collect_router_shift_metrics:
+            batch.update(
+                extract_current_router_shift_tensors(
+                    router_shift_capture,
+                    args=args,
+                    total_lengths=batch["total_lengths"],
+                    response_lengths=batch["response_lengths"],
+                    max_seq_lens=batch.get("max_seq_lens", None),
+                )
             )
-        else:
-            forward_kwargs = {
-                "input_ids": batch["tokens"],
-                "position_ids": None,
-                "attention_mask": None,
-                "labels": None,
-                "packed_seq_params": batch["packed_seq_params"],
-                "loss_mask": batch["full_loss_masks"],
-            }
-
-            if args.enable_mtp_training:
-                forward_kwargs["mtp_kwargs"] = {"mtp_labels": batch["tokens"]}
-
-            if batch["multimodal_train_inputs"] is not None:
-                forward_kwargs.update(batch["multimodal_train_inputs"])
-
-            output_tensor = model(**forward_kwargs)
 
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
@@ -645,7 +694,11 @@ def train(
             log_dict = {}
             for key, val in loss_dict.items():
                 metric_value = val.mean().item() if isinstance(val, torch.Tensor) else val
-                metric_key = key if key.startswith("grad/") else f"train/{role_tag}{key}"
+                # Keep selected namespaces as global groups in W&B (no implicit train/ prefix).
+                if key.startswith("grad/") or key.startswith("opd/") or key.startswith("train/"):
+                    metric_key = key
+                else:
+                    metric_key = f"train/{role_tag}{key}"
                 log_dict[metric_key] = metric_value
             log_dict[f"train/{role_tag}grad_norm"] = grad_norm
             if args.enable_mtp_training:

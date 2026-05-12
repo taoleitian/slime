@@ -27,6 +27,20 @@ class Sample:
     rollout_routed_experts: list[list[int]] | None = None  # Routed experts from rollout engine
     remove_sample: bool = False
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
+    teacher_topk_ids: list[list[int]] | None = None  # Top-k token IDs from teacher (per position) for forward KL
+    teacher_topk_logprobs: list[list[float]] | None = None  # Top-k log probs from teacher (per position) for forward KL
+    # Per-token turn-level advantages for turn-reward OPD training.
+    # Length equals response_length; each value is the normalized advantage for that token's turn.
+    # When set, compute_advantages_and_returns uses these in place of GRPO scalar advantages.
+    turn_advantages: list[float] | None = None
+    # Optional per-token binary mask produced by turn-level credit assignment.
+    # Length equals response_length. 1 keeps the token in policy loss, 0 masks it out.
+    # Applied in compute_advantages_and_returns (advantage stage) by multiplying loss_masks.
+    turn_adv_mask: list[int] | None = None
+    # Optional per-token multiplicative reweight factor for outcome-based advantages.
+    # Length equals response_length; 1.0 means unchanged.
+    # Applied in compute_advantages_and_returns on top of outcome/GRPO advantages.
+    turn_adv_weights: list[float] | None = None
 
     class Status(Enum):
         PENDING = "pending"

@@ -213,11 +213,12 @@ def gather_log_data(
 
         reduced_log_dict = {}
         for key in log_dict:
-            # Keep reward/opd/logps/tool_calls keys as-is (e.g. tool_calls/positive_tool_calling matches
+            # Keep reward/opd/advantage/logps/tool_calls keys as-is
+            # (e.g. tool_calls/positive_tool_calling matches
             # search_r1_rollout_log: tool_calls/browser.search/min).
             reduced_key = (
                 key
-                if key.startswith(("reward/", "opd/", "logps/", "tool_calls/"))
+                if key.startswith(("reward/", "opd/", "advantage/", "logps/", "tool_calls/"))
                 else f"{metric_name}/{key}"
             )
             reduced_log_dict[reduced_key] = sum([d[key] for d in gathered_log_dict]) / dp_size
@@ -239,9 +240,52 @@ def gather_log_data(
             neg_tool_calling = float(reduced_log_dict[_tcn])
             reduced_log_dict[_tcn] = neg_tool_calling / neg_count if neg_count > 0 else 0.0
 
+        # Advantage diagnostics by sample label:
+        # - main_*: outcome-driven scalar advantage
+        # - turn_*: mean turn-level advantage over response tokens (when available)
+        # - turn_*_abs: mean absolute turn-level advantage over response tokens
+        _amp = "advantage/main_positive"
+        _amn = "advantage/main_negative"
+        _ampc = "advantage/main_positive_sample_count"
+        _amnc = "advantage/main_negative_sample_count"
+        _atp = "advantage/turn_positive"
+        _atn = "advantage/turn_negative"
+        _atpa = "advantage/turn_positive_abs"
+        _atna = "advantage/turn_negative_abs"
+        _atpc = "advantage/turn_positive_sample_count"
+        _atnc = "advantage/turn_negative_sample_count"
+        if _amp in reduced_log_dict and _ampc in reduced_log_dict:
+            c = float(reduced_log_dict[_ampc])
+            v = float(reduced_log_dict[_amp])
+            reduced_log_dict[_amp] = v / c if c > 0 else 0.0
+        if _amn in reduced_log_dict and _amnc in reduced_log_dict:
+            c = float(reduced_log_dict[_amnc])
+            v = float(reduced_log_dict[_amn])
+            reduced_log_dict[_amn] = v / c if c > 0 else 0.0
+        if _atp in reduced_log_dict and _atpc in reduced_log_dict:
+            c = float(reduced_log_dict[_atpc])
+            v = float(reduced_log_dict[_atp])
+            reduced_log_dict[_atp] = v / c if c > 0 else 0.0
+        if _atn in reduced_log_dict and _atnc in reduced_log_dict:
+            c = float(reduced_log_dict[_atnc])
+            v = float(reduced_log_dict[_atn])
+            reduced_log_dict[_atn] = v / c if c > 0 else 0.0
+        if _atpa in reduced_log_dict and _atpc in reduced_log_dict:
+            c = float(reduced_log_dict[_atpc])
+            v = float(reduced_log_dict[_atpa])
+            reduced_log_dict[_atpa] = v / c if c > 0 else 0.0
+        if _atna in reduced_log_dict and _atnc in reduced_log_dict:
+            c = float(reduced_log_dict[_atnc])
+            v = float(reduced_log_dict[_atna])
+            reduced_log_dict[_atna] = v / c if c > 0 else 0.0
+
         # Keep sample-count fields as internal denominators only; do not emit to WandB.
         reduced_log_dict.pop(_tpc, None)
         reduced_log_dict.pop(_tnc, None)
+        reduced_log_dict.pop(_ampc, None)
+        reduced_log_dict.pop(_amnc, None)
+        reduced_log_dict.pop(_atpc, None)
+        reduced_log_dict.pop(_atnc, None)
 
         logger.info(f"{metric_name} {rollout_id}: {reduced_log_dict}")
 
@@ -456,6 +500,8 @@ def log_rollout_data(
                 "opd_answer_masks",
                 "sample_indices",
                 "rollout_routed_experts",
+                "old_router_topk_indices",
+                "old_router_topk_logprobs",
                 "max_seq_lens",
                 "dynamic_global_batch_size",
                 "partition",
@@ -481,7 +527,7 @@ def log_rollout_data(
                         "teacher_log_probs",
                         "opd_reverse_kl",
                     ]:
-                        val = torch.cat(val).clone().detach()
+                        cat_val = torch.cat(val).clone().detach()
                         sum_of_sample_mean = get_sum_of_sample_mean(
                             total_lengths,
                             response_lengths,
@@ -489,7 +535,25 @@ def log_rollout_data(
                             qkv_format=args.qkv_format,
                             max_seq_lens=max_seq_lens,
                         )
-                        val = cp_size * sum_of_sample_mean(val) / len(loss_masks)
+                        if key == "opd_reverse_kl":
+                            # Keep token-mean as the default OPD reverse-KL metric.
+                            opd_reverse_kl_token_mean = cp_size * sum_of_sample_mean(cat_val) / len(loss_masks)
+                            val = opd_reverse_kl_token_mean
+                            log_dict["reward/opd_reverse_kl_token_mean"] = float(opd_reverse_kl_token_mean.item())
+
+                            # Also expose sample-sum variant for diagnostics.
+                            sum_of_sample_sum = get_sum_of_sample_mean(
+                                total_lengths,
+                                response_lengths,
+                                loss_masks,
+                                calculate_per_token_loss=True,
+                                qkv_format=args.qkv_format,
+                                max_seq_lens=max_seq_lens,
+                            )
+                            opd_reverse_kl_sample_sum = cp_size * sum_of_sample_sum(cat_val) / len(loss_masks)
+                            log_dict["reward/opd_reverse_kl_sample_sum"] = float(opd_reverse_kl_sample_sum.item())
+                        else:
+                            val = cp_size * sum_of_sample_mean(cat_val) / len(loss_masks)
                     else:
                         val = torch.cat(val).clone().detach()
                         # Ensure numeric dtype compatible with mean() (e.g., handle int/bool tensors)
@@ -509,7 +573,6 @@ def log_rollout_data(
                 "task_rewards",
                 "combined_rewards",
                 "opd_reverse_kl",
-                "opd_adv_main_to_kl_ratio",
                 "search_r1_raw_reward",
                 "search_r1_combined_reward_pre_norm",
                 "format_reward",

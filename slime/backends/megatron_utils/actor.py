@@ -375,7 +375,16 @@ class MegatronTrainRayActor(TrainRayActor):
                         torch.tensor(sliced_answer_mask, device=torch.cuda.current_device(), dtype=torch.float32)
                     )
 
-        for key in ["rollout_log_probs", "teacher_log_probs", "teacher_topk_ids", "teacher_topk_logprobs", "teacher_topk_probs"]:
+        for key in [
+            "rollout_log_probs",
+            "teacher_log_probs",
+            "teacher_topk_ids",
+            "teacher_topk_logprobs",
+            "teacher_topk_probs",
+            "turn_advantages",
+            "turn_adv_masks",
+            "turn_adv_weights",
+        ]:
             if key not in rollout_data:
                 continue
             target_dtype = torch.long if key == "teacher_topk_ids" else torch.float32
@@ -389,14 +398,25 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
             ):
                 if log_prob is None:
-                    # Some zero-length responses have no response-aligned fields from rollout.
-                    if response_length == 0:
+                    if response_length == 0 or key in {"turn_advantages", "turn_adv_masks", "turn_adv_weights"}:
+                        # turn_advantages / turn_adv_masks / turn_adv_weights may be None for
+                        # single-turn samples or when the corresponding turn mode is disabled.
+                        # Represent them as empty lists for downstream per-sample fallback.
                         log_prob = []
                     else:
                         raise ValueError(
                             f"`{key}` at index {i} is None while response_length={response_length}. "
                             "Response-aligned fields must be present for non-empty responses."
                         )
+
+                if key in {"turn_advantages", "turn_adv_masks", "turn_adv_weights"} and len(log_prob) == 0:
+                    # Empty turn_advantages/turn_adv_masks/turn_adv_weights =
+                    # single-turn sample or feature disabled;
+                    # store empty tensor so loss.py can detect per-sample fallback.
+                    processed_values.append(
+                        torch.empty((0,), device=torch.cuda.current_device(), dtype=target_dtype)
+                    )
+                    continue
 
                 if len(log_prob) != response_length:
                     raise ValueError(
@@ -522,6 +542,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 data_iterator,
                 num_microbatches,
                 store_prefix=store_prefix,
+                collect_router_shift_metrics=(
+                    getattr(self.args, "enable_router_shift_metrics", False) and store_prefix == ""
+                ),
             )
 
     def train(self, rollout_id: int, rollout_data_ref: Box) -> None:
@@ -602,7 +625,11 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
 
                 self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
-                if not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
+                if (
+                    not self.args.use_rollout_logprobs
+                    or self.args.get_mismatch_metrics
+                    or getattr(self.args, "enable_router_shift_metrics", False)
+                ):
                     if self.args.use_routing_replay:
                         if self.args.use_rollout_routing_replay:
                             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
@@ -654,6 +681,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
 
             self.prof.step(rollout_id=rollout_id)
+
+        if getattr(self.args, "enable_router_shift_metrics", False):
+            rollout_data.pop("old_router_topk_indices", None)
+            rollout_data.pop("old_router_topk_logprobs", None)
 
         train_dump_utils.save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
 

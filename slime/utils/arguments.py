@@ -971,6 +971,18 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="The rollout routing replay technique from https://arxiv.org/abs/2510.11370",
             )
             parser.add_argument(
+                "--enable-router-shift-metrics",
+                action="store_true",
+                default=False,
+                help="Log full-batch RSPO-style MoE router shift diagnostics to W&B train metrics.",
+            )
+            parser.add_argument(
+                "--router-shift-gamma-min",
+                type=float,
+                default=0.8,
+                help="Gamma threshold for train/router_shift_clipfrac.",
+            )
+            parser.add_argument(
                 "--use-opsm",
                 action="store_true",
                 default=False,
@@ -1014,19 +1026,52 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="On-policy distillation KL penalty coefficient. Default is 1.0.",
             )
             parser.add_argument(
-                "--opd-kl-center-advantage",
-                action="store_true",
-                default=True,
-                dest="opd_kl_center_advantage",
+                "--opd-kl-type",
+                type=str,
+                choices=["reverse", "forward"],
+                default="reverse",
+                dest="opd_kl_type",
                 help=(
-                    "Subtract batch mean of OPD KL from advantages so gradients can be both positive and negative. Default True."
+                    "KL divergence direction for OPD: "
+                    "'reverse' (default) minimises KL(student||teacher) folded into advantages; "
+                    "'forward' minimises KL(teacher_topk||student_topk) as a training loss term "
+                    "using teacher top-k distributions (see --opd-forward-kl-top-k)."
                 ),
             )
             parser.add_argument(
-                "--no-opd-kl-center-advantage",
-                action="store_false",
-                dest="opd_kl_center_advantage",
-                help="Disable OPD KL mean centering on advantages (legacy behavior).",
+                "--opd-forward-kl-top-k",
+                type=int,
+                default=10,
+                dest="opd_forward_kl_top_k",
+                help=(
+                    "Number of teacher top-k tokens requested from the teacher server for forward KL. "
+                    "Forward-KL training uses only the top-10 teacher tokens; this value must be >= 10. "
+                    "Only used when --opd-kl-type=forward. Default is 10."
+                ),
+            )
+            parser.add_argument(
+                "--opd-forward-kl-log-ratio-clip",
+                type=float,
+                default=3.0,
+                dest="opd_forward_kl_log_ratio_clip",
+                help=(
+                    "Upper clipping threshold c for forward-KL per-term log-ratio: "
+                    "min(log p_teacher - log p_student, c). "
+                    "Only clips the log-ratio term; teacher probability weights are unchanged. "
+                    "Only used when --opd-kl-type=forward. Default is 3.0."
+                ),
+            )
+            parser.add_argument(
+                "--opd-reverse-kl-clip",
+                type=float,
+                default=0.0,
+                dest="opd_reverse_kl_clip",
+                help=(
+                    "Symmetric clipping threshold c for reverse-KL per-token term: "
+                    "clamp(student_logp - teacher_logp, -c, +c). "
+                    "Set to 0 to disable clipping. "
+                    "Only used when --opd-kl-type=reverse. Default is 0.0 (disabled)."
+                ),
             )
             parser.add_argument(
                 "--opd-mode",
@@ -1064,7 +1109,18 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=1.0,
                 help=(
                     "Top-p token filtering ratio for split_alpha OPD group means (tool/non-tool). "
-                    "1.0 keeps all tokens; lower values keep only highest reverse-KL tokens in each group."
+                    "1.0 keeps all tokens; lower values keep only tokens with largest |reverse-KL| in each group."
+                ),
+            )
+            parser.add_argument(
+                "--opd-entropy-top-p",
+                type=float,
+                default=1.0,
+                help=(
+                    "Top-p token filtering ratio by student entropy. "
+                    "Only tokens with the highest student entropy (most uncertain) are kept for OPD optimization. "
+                    "Applied globally across all assistant tokens after split_alpha weighting. "
+                    "1.0 = disable (keep all tokens); 0.2 = keep only the top 20%% highest-entropy tokens."
                 ),
             )
             parser.add_argument(
@@ -1094,56 +1150,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Outcome-aware OPD coefficient for negative samples. "
                     "Requires --opd-alpha-pos to be set."
-                ),
-            )
-            parser.add_argument(
-                "--disable-opd-key-token-mask",
-                action="store_false",
-                dest="opd_use_key_token_mask",
-                help=(
-                    "Disable OPD key-token masking. "
-                    "By default, OPD KL is only applied on key tokens (e.g., <answer> span when provided)."
-                ),
-            )
-            parser.add_argument(
-                "--disable-opd-sequence-kl",
-                action="store_false",
-                dest="opd_use_sequence_kl",
-                help=(
-                    "Disable sequence-level OPD KL aggregation. "
-                    "By default, OPD computes one sequence KL scalar on key tokens and applies it back to those tokens."
-                ),
-            )
-            parser.add_argument(
-                "--opd-sequence-kl-denom-cap",
-                type=int,
-                default=-1,
-                help=(
-                    "Cap for sequence-level OPD KL denominator on key-token count. "
-                    "Use <=0 to disable capping."
-                ),
-            )
-            parser.add_argument(
-                "--opd-sequence-kl-agg",
-                type=str,
-                choices=["mean", "p90", "topk_mean", "topn_mean"],
-                default="mean",
-                help=(
-                    "Aggregation used to compute sequence-level reverse KL on selected OPD tokens. "
-                    "'mean' uses masked mean (with optional denominator cap), "
-                    "'p90' uses the 90th percentile, 'topk_mean' averages the largest-k values based on "
-                    "a ratio (--opd-sequence-kl-topk-ratio) optionally capped by --opd-sequence-kl-denom-cap, "
-                    "and 'topn_mean' averages the largest-N values where N is given directly by "
-                    "--opd-sequence-kl-denom-cap."
-                ),
-            )
-            parser.add_argument(
-                "--opd-sequence-kl-topk-ratio",
-                type=float,
-                default=0.1,
-                help=(
-                    "When --opd-sequence-kl-agg=topk_mean, use this ratio of largest reverse-KL tokens "
-                    "to compute the sequence-level scalar."
                 ),
             )
             parser.add_argument(
@@ -1218,27 +1224,6 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
-                "--opd-debug-logp-alignment",
-                action="store_true",
-                default=False,
-                help=(
-                    "Print per-position OPD alignment details (token id, student/teacher logp, and diff) "
-                    "during advantage computation for debugging."
-                ),
-            )
-            parser.add_argument(
-                "--opd-debug-logp-max-samples",
-                type=int,
-                default=2,
-                help="Maximum number of samples to print for OPD logp alignment debug.",
-            )
-            parser.add_argument(
-                "--opd-debug-logp-max-tokens",
-                type=int,
-                default=64,
-                help="Maximum number of response tokens to print per sample in OPD logp alignment debug.",
-            )
-            parser.add_argument(
                 "--opd-zero-positive-advantage",
                 action="store_true",
                 default=False,
@@ -1253,6 +1238,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Apply outcome-aware sign filtering to OPD KL: keep KL<0 tokens for positive samples and "
                     "KL>0 tokens for negative samples."
+                ),
+            )
+            parser.add_argument(
+                "--opd-advantage-group-normalization",
+                action="store_true",
+                default=False,
+                dest="opd_advantage_group_normalization",
+                help=(
+                    "Mean-center OPD advantage within each prompt group (samples sharing one prompt). "
+                    "Only effective when n_samples_per_prompt > 1."
                 ),
             )
             parser.add_argument(
@@ -1648,6 +1643,355 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                     "If unset, the generator's built-in default (SEARCH_R1_CONFIGS['max_turns']) is used."
                 ),
             )
+            parser.add_argument(
+                "--search-r1-per-step-timeout-secs",
+                type=float,
+                default=0.0,
+                help=(
+                    "Per-step timeout in seconds for each LLM generation call and each tool call "
+                    "in Search-R1 rollouts. If a step exceeds this limit, the trajectory is marked "
+                    "as forced_truncate (zero advantage) and generation stops. "
+                    "0 (default) disables the timeout."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-use-turn-reward",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable turn-level reward for multi-turn Search-R1 trajectories. "
+                    "For each turn k, computes delta_V_k = V(S_{k+1}) - V(S_k) where V(S) is the "
+                    "teacher model's mean log-prob of the gold answer given prefix S "
+                    "(scored through --rm-url endpoint(s)). "
+                    "Per-turn advantage uses continuous delta_V and is scaled by "
+                    "--search-r1-turn-reward-alpha. "
+                    "Optionally normalized across turns (per-sample or group-level) by "
+                    "--search-r1-turn-adv-normalization. "
+                    "Per-token advantages vary by turn instead of being uniform across the sequence."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-reward-alpha",
+                type=float,
+                default=1.0,
+                help=(
+                    "Scale factor for continuous turn reward. "
+                    "Per-turn advantage is delta_V_k * alpha."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-reward-epsilon",
+                type=float,
+                default=0.0,
+                help=(
+                    "Reserved compatibility flag for legacy scripts. "
+                    "No effect in the current turn-advantage pipeline."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-normalization",
+                type=str,
+                choices=["none", "mean", "zscore", "group_mean"],
+                default="none",
+                help=(
+                    "Optional normalization for turn-level advantages "
+                    "before broadcasting to tokens: "
+                    "'none' keeps raw turn advantages; "
+                    "'mean' subtracts per-sample turn mean; "
+                    "'zscore' subtracts mean and divides by per-sample turn std; "
+                    "'group_mean' subtracts group (same prompt) mean at each turn index. "
+                    "Applied after --search-r1-turn-adv-remaining-space (if enabled) "
+                    "and before token-level broadcast."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-remaining-space",
+                action="store_true",
+                default=False,
+                help=(
+                    "Apply remaining-space normalization as the first step of turn advantage "
+                    "computation: delta_V_k_adj = delta_V_k / (-V(s_k) + epsilon). "
+                    "-V(s_k) is the headroom to the log-prob ceiling (0), so the adjusted "
+                    "value measures the fraction of remaining space consumed by this turn. "
+                    "This prevents systematic underweighting of later turns whose absolute "
+                    "delta_V is small only because V is already high. "
+                    "Epsilon is set by --search-r1-turn-adv-remaining-space-epsilon. "
+                    "Runs before --search-r1-turn-adv-normalization."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-remaining-space-epsilon",
+                type=float,
+                default=0.1,
+                help=(
+                    "Epsilon added to the remaining headroom -V(s_k) when "
+                    "--search-r1-turn-adv-remaining-space is enabled. "
+                    "Prevents division by zero when V(s_k) is already near 0 (the ceiling). "
+                    "Defaults to 0.1."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-remaining-space-mode",
+                type=str,
+                choices=["linear", "log_ratio"],
+                default="linear",
+                help=(
+                    "Computation mode when --search-r1-turn-adv-remaining-space is enabled. "
+                    "'linear': delta_V_k_adj = delta_V_k / (-V(s_k) + epsilon). "
+                    "'log_ratio': delta_V_k_adj = log(-V(s_k)+epsilon) - log(-V(s_{k+1})+epsilon). "
+                    "log_ratio telescopes over turns and preserves final-value ordering under "
+                    "the no-extra-transform setting."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-remaining-space-late-turn-boost",
+                type=float,
+                default=0.0,
+                help=(
+                    "Optional extra multiplicative boost for later turns when "
+                    "--search-r1-turn-adv-remaining-space is enabled. "
+                    "After remaining-space normalization, applies "
+                    "delta_V_k_adj *= (1 + beta * k/(T-1)) where k is 0-based tool-turn index "
+                    "and T is number of tool turns. beta>0 emphasizes later turns; beta=0 disables."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-post-group-norm",
+                action="store_true",
+                default=False,
+                help=(
+                    "After turn-level scaling, subtract one token-weighted group mean from all turns "
+                    "in the same prompt group. The mean is computed in token space over tool turns "
+                    "across all rollouts in the group (centering only; no std scaling). "
+                    "Requires samples to have group_index set."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-reward-gt-field",
+                type=str,
+                default="ground_truth",
+                help=(
+                    "Label field used to extract the gold answer text for turn-level V(S_k) scoring. "
+                    "Defaults to 'ground_truth' (same as --opd-teacher-reference-gt-field)."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-clip",
+                type=float,
+                default=0.0,
+                help=(
+                    "Clip threshold C applied to δ^{adj} after remaining-space normalization "
+                    "and before per-sample/group normalization: δ^{adj} = clip(δ^{adj}, -C, C). "
+                    "Prevents extreme values when V(s_t) is close to 0 and then drops sharply. "
+                    "0.0 (default) disables clipping. Recommended range: 3.0 ~ 5.0."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-last-delta-r-final",
+                action="store_true",
+                default=False,
+                help=(
+                    "Use R_final - V(s_T) as the delta for the last tool-calling turn "
+                    "instead of V(s_{T+1}) - V(s_T). "
+                    "R_final is the binary outcome reward {0, 1}; V(s_T) is the teacher value "
+                    "after the last tool call. This computes the TD error at the "
+                    "trajectory boundary, measuring how far the model's last-turn prediction "
+                    "was from the actual outcome."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-value-scale",
+                action="store_true",
+                default=False,
+                help=(
+                    "Weight outcome-based advantage by turn value function V(s_{t+1}) directly, "
+                    "instead of turn advantage (δV = V(s_{t+1}) − V(s_t)). "
+                    "For each tool-calling turn k: A_{g,k} = A_g * w_k where "
+                    "w_k = exp(α·A_g·V(s_{k+1})) / mean_k(exp(α·A_g·V(s_{k+1}))). "
+                    "Positive samples: turns that RESULT in high-value states get more credit. "
+                    "Negative samples: turns resulting in low-value states get more blame. "
+                    "Mean-preserving: mean_k(A_{g,k}) = A_g. "
+                    "Does not depend on delta_V — skips remaining-space, clip, and normalization. "
+                    "α is set by --search-r1-turn-adv-value-scale-alpha."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-value-scale-alpha",
+                type=float,
+                default=1.0,
+                help=(
+                    "Temperature α for --search-r1-turn-adv-value-scale softmax weighting. "
+                    "Controls concentration: large α → weights concentrate on highest/lowest V turns. "
+                    "Can be overridden per sign via --search-r1-turn-adv-value-scale-alpha-pos/-neg."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-value-scale-alpha-pos",
+                type=float,
+                default=None,
+                help=(
+                    "Optional positive-sample override for value-scale temperature α. "
+                    "Used when rollout-level advantage A_g > 0. "
+                    "If unset, falls back to --search-r1-turn-adv-value-scale-alpha."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-value-scale-alpha-neg",
+                type=float,
+                default=None,
+                help=(
+                    "Optional negative-sample override for value-scale temperature α. "
+                    "Used when rollout-level advantage A_g < 0. "
+                    "If unset, falls back to --search-r1-turn-adv-value-scale-alpha."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-value-scale-top-ratio",
+                type=float,
+                default=1.0,
+                help=(
+                    "Fraction of tool-calling turns kept when value-scale is enabled. "
+                    "Valid range: [0, 1]. 1.0 keeps all tool turns (default). "
+                    "When this value is < 1.0, keeps a minimum of 2 turns when available. "
+                    "For A_g > 0, keeps turns with highest V(s_{k+1}); for A_g < 0, "
+                    "keeps turns with lowest V(s_{k+1}). Non-kept tool turns receive 0 advantage. "
+                    "The final answer-only turn is still optimized with A_g."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-top-ratio",
+                type=float,
+                default=1.0,
+                help=(
+                    "Fraction of tool-calling turns kept (non-value-scale path). "
+                    "Selection is applied per rollout after remaining-space/normalization on turn scores. "
+                    "Valid range: [0, 1]. 1.0 keeps all turns (default). "
+                    "When this value is < 1.0, keeps a minimum of 2 turns when available. "
+                    "When rollout-level advantage A_g > 0, keeps highest-score turns; "
+                    "when A_g < 0, keeps lowest-score turns. "
+                    "Used by --search-r1-turn-adv-mode to select turns for masking/reweighting "
+                    "or to sparsify turn_advantages."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-clip-neg-for-positive",
+                action="store_true",
+                default=False,
+                help=(
+                    "In turn_advantages mode, zero out negative turn advantages (delta_V < 0) "
+                    "for samples with positive outcome reward (outcome=1). "
+                    "Prevents penalizing individual tool turns in ultimately successful trajectories."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-mode",
+                type=str,
+                choices=["mask", "value_reweight", "turn_advantages"],
+                default="mask",
+                help=(
+                    "How turn-value signals are applied to outcome-based advantages. "
+                    "'mask': non-kept turns (from --search-r1-turn-adv-top-ratio) are masked out from PG loss "
+                    "at advantage stage. "
+                    "'value_reweight': keep outcome/GRPO advantage path, and multiply per-token advantages by "
+                    "value-derived turn weights (optionally sparse-selected by top-ratio). "
+                    "'turn_advantages': use turn-level per-token advantages produced from delta_V pipeline "
+                    "(remaining-space/normalization/projection/top-ratio) in place of uniform GRPO token advantages "
+                    "for multi-turn samples. "
+                    "Only 'mask' and 'value_reweight' keep the outcome/GRPO path as the primary token-level signal."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-answer-tail-mode",
+                type=str,
+                choices=["none", "group_norm", "group_mean", "raw"],
+                default="none",
+                help=(
+                    "How to assign turn-level advantages to the final answer-only tail in "
+                    "--search-r1-turn-adv-mode=turn_advantages. "
+                    "'none' (default): keep answer-tail turn_advantages at 0. "
+                    "'group_norm': use teacher value after final answer turn V(s_{n+1}) and apply "
+                    "prompt-group normalization (z-score) across rollouts sharing one prompt, then "
+                    "broadcast the normalized scalar to all final answer-tail tokens. "
+                    "'group_mean': use teacher value V(s_{n+1}) and apply prompt-group mean-centering "
+                    "(V - group_mean, no std divide), then broadcast to all final answer-tail tokens. "
+                    "'raw': use raw teacher value V(s_{n+1}) directly (no group norm), "
+                    "then broadcast scale * V(s_{n+1}) to all final answer-tail tokens."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-answer-tail-scale",
+                type=float,
+                default=1.0,
+                help=(
+                    "Scale factor for --search-r1-turn-adv-answer-tail-mode in turn_advantages path. "
+                    "group_norm mode: scale * zscore(V(s_{n+1})) within prompt group. "
+                    "group_mean mode: scale * (V(s_{n+1}) - group_mean). "
+                    "raw mode: scale * V(s_{n+1}) directly."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-k",
+                type=int,
+                default=1,
+                help=(
+                    "Look-ahead horizon k for multi-step turn advantage aggregation. "
+                    "A_t = sum_{i=0}^{min(k-1, T-1-t)} beta^i * delta_V(t+i), "
+                    "where delta_V(t+i) is the (remaining-space-normalized) one-step value change. "
+                    "k=1 (default) recovers the original single-step delta_V behaviour. "
+                    "beta is set by --search-r1-turn-adv-beta."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-beta",
+                type=float,
+                default=1.0,
+                help=(
+                    "Per-step discount factor beta in [0, 1] for --search-r1-turn-adv-k > 1. "
+                    "A_t = sum_{i=0}^{k-1} beta^i * delta_V(t+i). "
+                    "beta=1.0 (default) gives equal weight to all k steps (pure telescoping sum). "
+                    "beta<1 down-weights later steps, matching a decaying credit-assignment prior. "
+                    "Has no effect when --search-r1-turn-adv-k=1."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-k-normalize",
+                action="store_true",
+                default=False,
+                help=(
+                    "Divide the K-step aggregated turn advantage by sum_{i=0}^{k-1} beta^i, "
+                    "i.e., (1 - beta^k) / (1 - beta) (or k when beta=1). This keeps the "
+                    "magnitude of A_t comparable across different K so that increasing K "
+                    "captures only look-ahead information rather than numerical inflation. "
+                    "Applied uniformly to both real delta_V terms and terminal-fill terms. "
+                    "Has no effect when --search-r1-turn-adv-k=1."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-k-terminal-outcome",
+                action="store_true",
+                default=False,
+                help=(
+                    "When --search-r1-turn-adv-k > 1, fill out-of-boundary steps in the k-step "
+                    "look-ahead window with the GRPO group-normalized outcome advantage A_g "
+                    "instead of truncating. "
+                    "A_t = sum_{i<T-t} beta^i*delta_V(t+i) + sum_{i>=T-t} beta^i*(scale*A_g). "
+                    "Gives the last few turns a strong positive signal on success and a strong "
+                    "negative signal on failure, proportional to terminal_scale. "
+                    "Scale is set by --search-r1-turn-adv-k-terminal-scale."
+                ),
+            )
+            parser.add_argument(
+                "--search-r1-turn-adv-k-terminal-scale",
+                type=float,
+                default=1.0,
+                help=(
+                    "Scale factor for the terminal outcome fill in "
+                    "--search-r1-turn-adv-k-terminal-outcome. "
+                    "Out-of-boundary steps are filled with terminal_scale * A_g, "
+                    "where A_g is the GRPO group-normalized advantage. "
+                    "Has no effect when --search-r1-turn-adv-k-terminal-outcome is disabled."
+                ),
+            )
             return parser
 
         def add_rollout_buffer_arguments(parser):
@@ -2023,6 +2367,13 @@ def slime_validate_args(args):
             raise ValueError("--opd-tool-kl-alpha must be in [0, 1].")
         if not (0.0 <= args.opd_split_alpha_top_p <= 1.0):
             raise ValueError("--opd-split-alpha-top-p must be in [0, 1].")
+        if not (0.0 <= args.opd_entropy_top_p <= 1.0):
+            raise ValueError("--opd-entropy-top-p must be in [0, 1].")
+        if args.opd_entropy_top_p < 1.0 and not args.use_rollout_entropy:
+            raise ValueError(
+                "--opd-entropy-top-p < 1.0 requires --use-rollout-entropy to be set "
+                "so that per-token student entropy is computed and available for filtering."
+            )
         if getattr(args, "opd_use_answer_kl", False):
             if not (0.0 <= args.opd_answer_kl_alpha <= 1.0):
                 raise ValueError("--opd-answer-kl-alpha must be in [0, 1] when --opd-use-answer-kl is set.")
@@ -2032,6 +2383,26 @@ def slime_validate_args(args):
                 )
         if args.opd_mode not in {"naive", "split_alpha"}:
             raise ValueError("--opd-mode must be one of: naive, split_alpha.")
+        opd_kl_type = getattr(args, "opd_kl_type", "reverse")
+        if opd_kl_type not in {"reverse", "forward"}:
+            raise ValueError("--opd-kl-type must be one of: reverse, forward.")
+        if opd_kl_type == "forward":
+            top_k = getattr(args, "opd_forward_kl_top_k", 10)
+            if top_k < 1:
+                raise ValueError("--opd-forward-kl-top-k must be >= 1.")
+            if top_k < 10:
+                raise ValueError("--opd-forward-kl-top-k must be >= 10 for forward KL (top-10 computation).")
+            clip_c = float(getattr(args, "opd_forward_kl_log_ratio_clip", 3.0))
+            if clip_c <= 0:
+                raise ValueError("--opd-forward-kl-log-ratio-clip must be > 0.")
+            if args.opd_type == "megatron":
+                raise ValueError(
+                    "--opd-kl-type=forward requires --opd-type=sglang (teacher top-k distributions "
+                    "must be fetched from an sglang server)."
+                )
+        reverse_clip_c = float(getattr(args, "opd_reverse_kl_clip", 0.0))
+        if reverse_clip_c < 0:
+            raise ValueError("--opd-reverse-kl-clip must be >= 0.")
     else:
         # If OPD is not enabled, opd_teacher_load should not be set
         if args.opd_teacher_load is not None:
@@ -2080,6 +2451,11 @@ def slime_validate_args(args):
 
     if args.use_rollout_logprobs:
         assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
+
+    if args.enable_router_shift_metrics:
+        assert (
+            not args.use_rollout_logprobs
+        ), "enable_router_shift_metrics requires actor old-logprob computation; disable use_rollout_logprobs."
 
     if args.get_mismatch_metrics:
         assert (
@@ -2180,6 +2556,11 @@ def slime_validate_args(args):
     if args.n_samples_per_prompt == 1:
         args.grpo_std_normalization = False
         logger.info("n_samples_per_prompt is set to 1, grpo_std_normalization will be set to False.")
+        if getattr(args, "opd_advantage_group_normalization", False):
+            args.opd_advantage_group_normalization = False
+            logger.info(
+                "n_samples_per_prompt is set to 1, opd_advantage_group_normalization will be set to False."
+            )
 
     if args.over_sampling_batch_size is None:
         args.over_sampling_batch_size = args.rollout_batch_size

@@ -7,7 +7,12 @@ __all__ = ["get_async_loop", "run"]
 # Create a background event loop thread
 class AsyncLoopThread:
     def __init__(self):
-        self.loop = asyncio.new_event_loop()
+        # Always use stdlib event loop here instead of policy-driven loop
+        # (e.g. uvloop), to avoid libuv fork/thread edge-case aborts.
+        try:
+            self.loop = asyncio.SelectorEventLoop()
+        except Exception:
+            self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._start_loop, daemon=True)
         self._thread.start()
 

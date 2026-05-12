@@ -532,6 +532,13 @@ def _compute_server_args(
             kwargs[attr.name] = getattr(args, f"sglang_{attr.name}")
         unused_keys.discard(attr.name)
 
+    if args.use_rollout_routing_replay and "enable_return_routed_experts" in unused_keys:
+        raise RuntimeError(
+            "use_rollout_routing_replay is enabled, but current SGLang ServerArgs "
+            "does not support `enable_return_routed_experts`. Please upgrade sglang "
+            "to a version that supports routed experts return."
+        )
+
     # for compatibility with old args
     if len(unused_keys) > 0:
         logger.info(f"Warning: The following arguments is not supported in the current sglang: {unused_keys}.")

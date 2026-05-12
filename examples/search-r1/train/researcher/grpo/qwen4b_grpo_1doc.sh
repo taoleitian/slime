@@ -52,12 +52,12 @@ echo "Eval retrieval URL: ${RETRIEVAL_URL_EVAL}"
 # Multi-hop JSONL: inject first N hop_chain steps (0=off; same semantics as qwen4b_grpo.sh).
 : "${SEARCH_R1_HOP_CHAIN_STEPS:=0}"
 
-TASK_NAME="grpo_5hop_1doc_50_test"
+TASK_NAME="grpo_5hop_1doc_baseline_level3"
 PROJECT_NAME="multi-doc-5hop_1doc"
 MODEL_DIR=${MODEL_DIR:-/data/users/leitian/models}
 DATA_DIR=${DATA_DIR:-/data/users/leitian}
 # PROMPT_DATA=${PROMPT_DATA:-$DATA_DIR/asearcher_en_no_math_train/train.parquet}
-PROMPT_DATA=${PROMPT_DATA:-/root/slime/data/synthetic/multi-doc/5hop_1docs_pass_train.jsonl}
+PROMPT_DATA=${PROMPT_DATA:-/root/slime/data/synthetic/multi-doc/1doc/level3_5hop_train.jsonl}
 EXP_DIR_BASE=${EXP_DIR_BASE:-/data/users/leitian/ckpt/${PROJECT_NAME}/${TASK_NAME}}
 CKPT_DIR=${CKPT_DIR:-$EXP_DIR_BASE/ckpt}
 ROLLOUT_JSONL_DIR=${ROLLOUT_JSONL_DIR:-$EXP_DIR_BASE/rollout}
@@ -91,8 +91,8 @@ HAS_NVLINK=1  # B200 8-GPU nodes have NVSwitch
 source "$SLIME_DIR/scripts/models/qwen3-4B-Instruct-2507.sh"
 
 CKPT_ARGS=(
-   --hf-checkpoint /data/users/leitian/ckpt/multi-doc-5hop_2doc/grpo_5hop_thinking_test_new/ckpt/iter_0000049_hf
-   --ref-load /data/users/leitian/ckpt/multi-doc-5hop_2doc/grpo_5hop_thinking_test_new/ckpt/iter_0000449_torch_dist
+   --hf-checkpoint /data/users/leitian/ckpt/multi-doc-5hop_1doc/grpo_5hop_1doc_baseline/ckpt/iter_0000099_hf
+   --ref-load /data/users/leitian/ckpt/multi-doc-5hop_1doc/grpo_5hop_1doc_baseline/ckpt/iter_0000099_torch_dist
    #--ref-load /data/users/leitian/ckpt/slime-opd-openresearcher/grpo_5hop/ckpt/iter_0000049_torch_dist
    --load $CKPT_DIR
    --save $CKPT_DIR
@@ -151,7 +151,7 @@ GRPO_ARGS=(
    --kl-loss-type low_var_kl
    --entropy-coef 0.0
    --eps-clip 0.2
-   --eps-clip-high 0.28
+   --eps-clip-high 0.2
    --calculate-per-token-loss
    # Upweight PG loss on tool-calling tokens (1.0 = no-op; e.g. 2.0 doubles their PG loss)
   --use-tis

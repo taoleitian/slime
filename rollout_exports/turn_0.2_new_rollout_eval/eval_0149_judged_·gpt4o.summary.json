@@ -1,0 +1,11 @@
+{
+  "input": "/data/users/leitian/ckpt/4b_bcplus/turn_0.2_log_norm/rollout/eval/eval_0149.jsonl",
+  "output": "/home/v-leitiantao/code/slime/rollout_exports/turn_0.2_new_rollout_eval/eval_0149_judged_\u00b7gpt4o.jsonl",
+  "model": "gpt-4o_2024-11-20",
+  "total": 830,
+  "skipped": 0,
+  "judged": 830,
+  "parsed_ok": 823,
+  "correct": 141,
+  "accuracy_parsed": 0.17132442284325639
+}

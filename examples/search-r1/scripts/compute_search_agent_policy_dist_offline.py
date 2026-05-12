@@ -32,6 +32,7 @@ import asyncio
 import html
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -129,18 +130,56 @@ def _render_teacher_prompt(
 # ---------------------------------------------------------------------------
 
 def _extract_gold_text(rec: dict) -> str:
-    rm = rec.get("reward_model")
-    if not isinstance(rm, dict):
-        return ""
-    gt = rm.get("ground_truth", {})
-    t = gt.get("target", "") if isinstance(gt, dict) else str(gt)
-    if isinstance(t, (list, tuple)):
-        return ", ".join(str(x).strip() for x in t if str(x).strip())
-    return str(t).strip()
+    def _from_gt_container(obj: Any) -> str:
+        if not isinstance(obj, dict):
+            return ""
+        gt = obj.get("ground_truth", {})
+        t = gt.get("target", "") if isinstance(gt, dict) else str(gt)
+        if isinstance(t, (list, tuple)):
+            return ", ".join(str(x).strip() for x in t if str(x).strip())
+        return str(t).strip()
+
+    for container_key in ("reward_model", "label"):
+        val = _from_gt_container(rec.get(container_key))
+        if val:
+            return val
+
+    # Fallbacks for datasets not using reward_model.ground_truth.target.
+    for cand in (
+        rec.get("answer"),
+        rec.get("ground_truth"),
+        rec.get("gold_answer"),
+        rec.get("golden_answer"),
+        rec.get("golden_answers"),
+        (rec.get("metadata") or {}).get("ground_truth") if isinstance(rec.get("metadata"), dict) else None,
+        (rec.get("metadata") or {}).get("answer") if isinstance(rec.get("metadata"), dict) else None,
+    ):
+        if cand is None:
+            continue
+        if isinstance(cand, (list, tuple)):
+            joined = ", ".join(str(x).strip() for x in cand if str(x).strip())
+            if joined:
+                return joined
+            continue
+        s = str(cand).strip()
+        if s:
+            return s
+    return ""
+
+
+def _get_prompt_text_for_base(rec: dict) -> str:
+    rendered = rec.get("rendered_initial_prompt")
+    if isinstance(rendered, str) and rendered:
+        return rendered
+    for key in ("prompt", "original_prompt"):
+        val = rec.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
 
 
 def build_base_full_text(rec: dict) -> str:
-    rendered = rec.get("rendered_initial_prompt") or ""
+    rendered = _get_prompt_text_for_base(rec)
     response = rec.get("response") or ""
     return rendered + response
 
@@ -178,6 +217,306 @@ def build_hinted_full_text(
     if rendered is None:
         return build_base_full_text(rec)
     return rendered + (rec.get("response") or "")
+
+
+# ---------------------------------------------------------------------------
+# Turn-level TPS helpers
+# ---------------------------------------------------------------------------
+
+_ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
+_EXACT_ANSWER_RE = re.compile(r"Exact Answer\s*:\s*(.+?)(?:\n|$)", re.IGNORECASE)
+_TOOL_RESPONSE_DELTA_RE = re.compile(
+    r"<\|im_start\|>tool\n<tool_response>\n.*?\n</tool_response>\n<\|im_end\|>\n<\|im_start\|>assistant\n",
+    re.DOTALL,
+)
+_TOOL_CALL_BODY_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_pred_answer_text(rec: dict) -> str:
+    response = rec.get("response")
+    if not isinstance(response, str):
+        response = str(response or "")
+    response_unescaped = html.unescape(response)
+
+    for text in (response, response_unescaped):
+        m_list = _ANSWER_RE.findall(text)
+        if m_list:
+            # Use the last non-empty closed <answer> block.
+            for m in reversed(m_list):
+                s = str(m).strip()
+                if s:
+                    return s
+
+    # Fallback: unclosed <answer> ... (to end / next chat marker).
+    for text in (response, response_unescaped):
+        lo = text.lower()
+        pos = lo.rfind("<answer>")
+        if pos >= 0:
+            tail = text[pos + len("<answer>") :]
+            cut = re.split(r"(?:<\|im_end\|>|<\|im_start\|>|</answer>)", tail, maxsplit=1)[0]
+            s = cut.strip()
+            if s:
+                return s
+
+    m_exact = _EXACT_ANSWER_RE.search(response_unescaped)
+    if m_exact:
+        val = str(m_exact.group(1)).strip()
+        m_in = _ANSWER_RE.search(val)
+        if m_in:
+            return str(m_in.group(1)).strip()
+        return val
+
+    meta = rec.get("metadata")
+    if isinstance(meta, dict):
+        for key in ("pred_answer", "final_answer", "answer", "model_answer"):
+            v = meta.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+
+    if "<|im_start|>assistant\n" in response:
+        tail = response.split("<|im_start|>assistant\n")[-1]
+        tail = re.sub(r"<tool_call>.*?</tool_call>", " ", tail, flags=re.DOTALL)
+        tail = re.sub(r"<tool_response>.*?</tool_response>", " ", tail, flags=re.DOTALL)
+        tail = re.sub(r"\s+", " ", tail).strip()
+        if tail:
+            return tail
+
+    return ""
+
+
+def _wrap_answer_for_scoring(answer_text: str) -> str:
+    s = str(answer_text or "").strip()
+    if not s:
+        return ""
+    if re.match(r"^\s*<answer>.*</answer>\s*$", s, flags=re.DOTALL | re.IGNORECASE):
+        return s
+    return f"<answer>{s}</answer>"
+
+
+def _strip_generated_answer_from_prefix(prefix_text: str, rendered_prompt: str) -> str:
+    """Remove generated answer segment from prefix before appending scoring answer.
+
+    This avoids duplicate answer tags like:
+      ...<answer>model_answer</answer><answer>candidate</answer>
+    on late-turn prefixes that already include a produced final answer.
+    """
+    p = prefix_text if isinstance(prefix_text, str) else str(prefix_text or "")
+    r = rendered_prompt if isinstance(rendered_prompt, str) else str(rendered_prompt or "")
+    if not p:
+        return p
+
+    if r and p.startswith(r):
+        tail = p[len(r) :]
+        idx = tail.lower().rfind("<answer>")
+        if idx >= 0:
+            return r + tail[:idx]
+        return p
+
+    # Fallback when rendered prompt prefix is unavailable.
+    idx = p.lower().rfind("<answer>")
+    if idx >= 0:
+        as_idx = p.lower().rfind("<|im_start|>assistant")
+        if as_idx >= 0 and idx > as_idx:
+            return p[:idx]
+    return p
+
+
+def _split_turn_chunks(response: str) -> list[str]:
+    if not isinstance(response, str) or not response:
+        return []
+
+    chunks: list[str] = []
+    cursor = 0
+    for m in _TOOL_RESPONSE_DELTA_RE.finditer(response):
+        end = m.end()
+        if end > cursor:
+            part = response[cursor:end]
+            if part:
+                chunks.append(part)
+        cursor = end
+
+    if cursor < len(response):
+        tail = response[cursor:]
+        if tail:
+            chunks.append(tail)
+
+    if not chunks:
+        chunks.append(response)
+
+    return chunks
+
+
+def _build_turn_prefixes(rec: dict) -> list[str]:
+    prompt = rec.get("rendered_initial_prompt")
+    if not isinstance(prompt, str) or not prompt:
+        p_alt = rec.get("prompt")
+        if isinstance(p_alt, str) and p_alt:
+            prompt = p_alt
+        else:
+            p_alt = rec.get("original_prompt")
+            if isinstance(p_alt, str) and p_alt:
+                prompt = p_alt
+    if not isinstance(prompt, str):
+        prompt = str(prompt or "")
+
+    response = rec.get("response")
+    if not isinstance(response, str):
+        response = str(response or "")
+
+    turns = _split_turn_chunks(response)
+    prefixes = [prompt]
+    cur = prompt
+    for t in turns:
+        cur += t
+        prefixes.append(cur)
+    return prefixes
+
+
+def _tool_call_body_spans_by_turn(response: str) -> list[list[tuple[int, int]]]:
+    """Return char spans of <tool_call>...</tool_call> body for each turn chunk."""
+    if not isinstance(response, str) or not response:
+        return []
+    spans_by_turn: list[list[tuple[int, int]]] = []
+    chunks = _split_turn_chunks(response)
+    cursor = 0
+    for chunk in chunks:
+        turn_spans: list[tuple[int, int]] = []
+        for m in _TOOL_CALL_BODY_RE.finditer(chunk):
+            s = cursor + m.start(1)
+            e = cursor + m.end(1)
+            if e > s:
+                turn_spans.append((s, e))
+        spans_by_turn.append(turn_spans)
+        cursor += len(chunk)
+    # Drop trailing non-tool "answer-only" chunk if present.
+    if spans_by_turn and len(spans_by_turn[-1]) == 0:
+        spans_by_turn = spans_by_turn[:-1]
+    return spans_by_turn
+
+
+def _char_spans_to_token_indices(
+    tokenizer: Any,
+    text: str,
+    spans: list[tuple[int, int]],
+    *,
+    max_tokens: int,
+) -> list[int]:
+    if not spans or max_tokens <= 0:
+        return []
+
+    # Prefer exact offset mapping when available.
+    try:
+        enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+        offsets = enc.get("offset_mapping")
+        if isinstance(offsets, list) and offsets:
+            idxs: list[int] = []
+            for i, off in enumerate(offsets):
+                if i >= max_tokens:
+                    break
+                if not isinstance(off, (list, tuple)) or len(off) < 2:
+                    continue
+                a, b = int(off[0]), int(off[1])
+                if b <= a:
+                    continue
+                for s, e in spans:
+                    if b > s and a < e:
+                        idxs.append(i)
+                        break
+            return idxs
+    except Exception:
+        pass
+
+    # Fallback: map by token counts of prefixes.
+    idx_set: set[int] = set()
+    for s, e in spans:
+        try:
+            s_tok = len(tokenizer(text[:s], add_special_tokens=False)["input_ids"])
+            e_tok = len(tokenizer(text[:e], add_special_tokens=False)["input_ids"])
+        except Exception:
+            continue
+        s_tok = max(0, min(s_tok, max_tokens))
+        e_tok = max(0, min(e_tok, max_tokens))
+        for i in range(s_tok, e_tok):
+            idx_set.add(i)
+    return sorted(idx_set)
+
+
+def compute_tool_call_turn_reverse_kl(records: list[dict], tokenizer: Any) -> list[dict]:
+    """Per-turn avg reverse-kl proxy on tool_call body tokens: mean(log p_base - log p_hinted)."""
+    for rec in records:
+        base_lp = np.asarray(rec.get("base_log_probs") or [], dtype=np.float64)
+        hinted_lp = np.asarray(rec.get("hinted_log_probs") or [], dtype=np.float64)
+        n = min(len(base_lp), len(hinted_lp))
+
+        rec["tool_call_turn_reverse_kl"] = []
+        rec["tool_call_turn_token_counts"] = []
+        rec["tool_call_turn_reverse_kl_mean"] = None
+
+        if n <= 0:
+            continue
+
+        response = rec.get("response")
+        if not isinstance(response, str):
+            response = str(response or "")
+        if not response:
+            continue
+
+        spans_by_turn = _tool_call_body_spans_by_turn(response)
+        if not spans_by_turn:
+            continue
+
+        token_rkl = base_lp[:n] - hinted_lp[:n]
+        turn_vals: list[float | None] = []
+        turn_counts: list[int] = []
+        for turn_spans in spans_by_turn:
+            idxs = _char_spans_to_token_indices(tokenizer, response, turn_spans, max_tokens=n)
+            if not idxs:
+                turn_vals.append(None)
+                turn_counts.append(0)
+                continue
+            arr = token_rkl[np.asarray(idxs, dtype=np.int64)]
+            turn_vals.append(float(np.mean(arr)))
+            turn_counts.append(int(len(idxs)))
+
+        rec["tool_call_turn_reverse_kl"] = turn_vals
+        rec["tool_call_turn_token_counts"] = turn_counts
+        valid = [x for x in turn_vals if x is not None]
+        if valid:
+            rec["tool_call_turn_reverse_kl_mean"] = float(np.mean(np.asarray(valid, dtype=np.float64)))
+
+    return records
+
+
+def _tail_truncate_token_ids(ids: list[int], max_length: int) -> list[int]:
+    if max_length > 0 and len(ids) > max_length:
+        return ids[-max_length:]
+    return ids
+
+
+def _align_logprobs_to_input_ids(logprobs: list[float], input_len: int) -> list[float]:
+    """Best-effort alignment between returned input-token logprobs and input_ids length.
+
+    Different backend versions may return:
+      - exactly len(input_ids)
+      - len(input_ids)+1 with a BOS-like slot
+      - a longer list (extra prefix slots)
+      - a shorter tail-only list
+    """
+    if input_len <= 0:
+        return []
+    if not logprobs:
+        return []
+    n = len(logprobs)
+    if n == input_len:
+        return logprobs
+    if n == input_len + 1:
+        return logprobs[1:]
+    if n > input_len + 1:
+        # Prefer dropping the first slot if present, then keep the aligned tail.
+        tail = logprobs[1:] if (n - 1) >= input_len else logprobs
+        return tail[-input_len:]
+    # n < input_len: likely tail-only return; keep as-is and let caller use answer tail.
+    return logprobs
 
 
 # ---------------------------------------------------------------------------
@@ -252,11 +591,15 @@ async def run_logprobs(
                 rec["hinted_log_probs"] = []
                 return
 
-            if len(ids_base) <= response_length or len(ids_hinted) <= response_length:
+            if len(ids_base) < response_length or len(ids_hinted) < response_length:
                 rec["base_log_probs"] = []
                 rec["hinted_log_probs"] = []
                 if progress:
-                    print(f"[{idx+1}/{total}] skip: seq shorter than response_length={response_length}", file=sys.stderr)
+                    print(
+                        f"[{idx+1}/{total}] skip: seq shorter than response_length={response_length} "
+                        f"(base_len={len(ids_base)} hinted_len={len(ids_hinted)} max_length={max_length})",
+                        file=sys.stderr,
+                    )
                 return
 
             async with sem:
@@ -271,9 +614,8 @@ async def run_logprobs(
                     rec["hinted_log_probs"] = []
                     return
 
-            # Drop BOS position (always 0.0 / None from sglang)
-            if len(base_lps)   > 1: base_lps   = base_lps[1:]
-            if len(hinted_lps) > 1: hinted_lps = hinted_lps[1:]
+            base_lps = _align_logprobs_to_input_ids(base_lps, len(ids_base))
+            hinted_lps = _align_logprobs_to_input_ids(hinted_lps, len(ids_hinted))
 
             if len(base_lps) < response_length or len(hinted_lps) < response_length:
                 rec["base_log_probs"] = []
@@ -301,6 +643,497 @@ async def run_logprobs(
         await asyncio.gather(*[process(i, r) for i, r in enumerate(records)])
 
     return records
+
+
+# ---------------------------------------------------------------------------
+# Turn Preference Shift (TPS)
+# ---------------------------------------------------------------------------
+
+def extract_final_answer(response: str) -> str:
+    """Extract final predicted answer text with a few robust fallbacks."""
+    rec = {"response": response, "metadata": {}}
+    return _extract_pred_answer_text(rec)
+
+
+def identify_turn_prefixes(rendered_initial_prompt: str, response: str) -> list[str]:
+    """Return [S_0, S_1, ..., S_n], where S_k is history after turn k."""
+    rec = {"rendered_initial_prompt": rendered_initial_prompt, "response": response}
+    return _build_turn_prefixes(rec)
+
+
+async def _score_answer_given_prefix(
+    session: aiohttp.ClientSession,
+    url: str,
+    prefix_ids: list[int],
+    answer_ids: list[int],
+    timeout: float,
+) -> float | None:
+    """Length-normalised log-prob: (1/|answer|) * Σ_t log q(answer_t | prefix, answer_{<t})."""
+    if not answer_ids:
+        return None
+    full_ids = prefix_ids + answer_ids
+    lps_raw = await _fetch_logprobs(session, url, full_ids, timeout)
+    lps = _align_logprobs_to_input_ids(lps_raw, len(full_ids))
+
+    if len(lps) >= len(full_ids):
+        answer_lps = lps[len(prefix_ids): len(prefix_ids) + len(answer_ids)]
+    else:
+        # Tail-only fallback: as long as answer tail exists, still compute score.
+        if len(lps) < len(answer_ids):
+            return None
+        answer_lps = lps[-len(answer_ids):]
+
+    if len(answer_lps) != len(answer_ids):
+        return None
+    return float(np.mean(np.asarray(answer_lps, dtype=np.float64)))
+
+
+async def run_tps(
+    records: list[dict],
+    tokenizer: Any,
+    model_url: str,
+    *,
+    answer_wrap: bool,
+    max_length: int,
+    timeout: float,
+    concurrency: int,
+    progress: bool,
+) -> list[dict]:
+    """Compute Turn Preference Shift (TPS) scores for every record."""
+    sem = asyncio.Semaphore(max(1, concurrency))
+    total = len(records)
+
+    async with aiohttp.ClientSession() as session:
+
+        async def process(idx: int, rec: dict) -> None:
+            rendered = rec.get("rendered_initial_prompt") or ""
+            response = rec.get("response") or ""
+
+            gold_text = _extract_gold_text(rec)
+            pred_text = _extract_pred_answer_text(rec)
+            gold_score_text = _wrap_answer_for_scoring(gold_text) if answer_wrap else str(gold_text or "").strip()
+            pred_score_text = _wrap_answer_for_scoring(pred_text) if answer_wrap else str(pred_text or "").strip()
+
+            rec["tps_gold_text"] = gold_text
+            rec["tps_pred_text"] = pred_text
+            rec["tps_answer_wrap_used"] = bool(answer_wrap)
+            rec["tps_gold_score_text"] = gold_score_text
+            rec["tps_pred_score_text"] = pred_score_text
+
+            if not gold_score_text or not pred_score_text:
+                rec["tps_gt_logprobs"] = []
+                rec["tps_pred_logprobs"] = []
+                rec["tps_gt_probs"] = []
+                rec["tps_pred_probs"] = []
+                rec["tps_margins"] = []
+                rec["tps_scores"] = []
+                if progress:
+                    print(
+                        f"[{idx+1}/{total}] skip: missing answer "
+                        f"(gold={bool(gold_score_text)} pred={bool(pred_score_text)})",
+                        file=sys.stderr,
+                    )
+                return
+
+            prefixes = identify_turn_prefixes(rendered, response)
+            turn_chunks = _split_turn_chunks(response)
+            # Drop trailing answer-only chunk so TPS focuses on tool-calling turns.
+            if (
+                turn_chunks
+                and len(prefixes) == len(turn_chunks) + 1
+                and _TOOL_CALL_BODY_RE.search(turn_chunks[-1]) is None
+            ):
+                prefixes = prefixes[:-1]
+            if len(prefixes) < 2:
+                rec["tps_gt_logprobs"] = []
+                rec["tps_pred_logprobs"] = []
+                rec["tps_gt_probs"] = []
+                rec["tps_pred_probs"] = []
+                rec["tps_margins"] = []
+                rec["tps_scores"] = []
+                rec["tps_n_prefixes"] = len(prefixes)
+                if progress:
+                    print(f"[{idx+1}/{total}] skip: no tool turns for TPS", file=sys.stderr)
+                return
+
+            try:
+                gold_ids = tokenizer(gold_score_text, add_special_tokens=False)["input_ids"]
+                pred_ids = tokenizer(pred_score_text, add_special_tokens=False)["input_ids"]
+            except Exception as e:
+                print(f"[{idx}] tokenize error: {e}", file=sys.stderr)
+                rec["tps_gt_logprobs"] = []
+                rec["tps_pred_logprobs"] = []
+                rec["tps_gt_probs"] = []
+                rec["tps_pred_probs"] = []
+                rec["tps_margins"] = []
+                rec["tps_scores"] = []
+                return
+
+            if not gold_ids or not pred_ids:
+                rec["tps_gt_logprobs"] = []
+                rec["tps_pred_logprobs"] = []
+                rec["tps_gt_probs"] = []
+                rec["tps_pred_probs"] = []
+                rec["tps_margins"] = []
+                rec["tps_scores"] = []
+                return
+
+            max_answer_tokens = max(1, max_length - 1)
+            if len(gold_ids) > max_answer_tokens:
+                gold_ids = gold_ids[-max_answer_tokens:]
+            if len(pred_ids) > max_answer_tokens:
+                pred_ids = pred_ids[-max_answer_tokens:]
+
+            answer_reserve = max(len(gold_ids), len(pred_ids)) + 16
+            prefix_max = max(1, max_length - answer_reserve)
+
+            async def score_prefix(prefix_text: str) -> tuple[float | None, float | None, float | None]:
+                try:
+                    prefix_for_scoring = _strip_generated_answer_from_prefix(prefix_text, rendered)
+                    prefix_ids = tokenizer(prefix_for_scoring, add_special_tokens=False)["input_ids"]
+                    prefix_ids = _tail_truncate_token_ids(prefix_ids, prefix_max)
+                    async with sem:
+                        g_score, p_score = await asyncio.gather(
+                            _score_answer_given_prefix(session, model_url, prefix_ids, gold_ids, timeout),
+                            _score_answer_given_prefix(session, model_url, prefix_ids, pred_ids, timeout),
+                        )
+                    if g_score is None or p_score is None:
+                        return None, None, None
+                    return float(g_score), float(p_score), float(g_score - p_score)
+                except Exception as e:
+                    print(f"[{idx}] prefix scoring error: {e}", file=sys.stderr)
+                    return None, None, None
+
+            raw_scores = await asyncio.gather(*[score_prefix(p) for p in prefixes])
+            gt_logps: list[float | None] = [x[0] for x in raw_scores]
+            pred_logps: list[float | None] = [x[1] for x in raw_scores]
+            margins: list[float | None] = [x[2] for x in raw_scores]
+
+            # TPS: Δ_k = M_k − M_{k−1}  for k = 1 … n
+            tps_scores: list[float | None] = [
+                (margins[k] - margins[k - 1])  # type: ignore[operator]
+                if (margins[k] is not None and margins[k - 1] is not None)
+                else None
+                for k in range(1, len(margins))
+            ]
+            gt_probs: list[float | None] = [
+                (float(math.exp(x)) if x is not None and math.isfinite(x) and x > -745 else (0.0 if x is not None else None))
+                for x in gt_logps
+            ]
+            pred_probs: list[float | None] = [
+                (float(math.exp(x)) if x is not None and math.isfinite(x) and x > -745 else (0.0 if x is not None else None))
+                for x in pred_logps
+            ]
+
+            rec["tps_gt_logprobs"] = gt_logps
+            rec["tps_pred_logprobs"] = pred_logps
+            rec["tps_gt_probs"] = gt_probs
+            rec["tps_pred_probs"] = pred_probs
+            rec["tps_margins"] = margins
+            rec["tps_scores"] = tps_scores
+            rec["tps_n_prefixes"] = len(prefixes)
+
+            if progress:
+                n_valid = sum(1 for s in tps_scores if s is not None)
+                msg = (
+                    f"[{idx+1}/{total}] done: {len(prefixes)} prefixes, "
+                    f"{n_valid}/{len(tps_scores)} valid TPS scores"
+                )
+                if n_valid == 0:
+                    msg += (
+                        f" (gold_tok={len(gold_ids)} pred_tok={len(pred_ids)} "
+                        f"resp_chars={len(response)})"
+                    )
+                print(msg, file=sys.stderr)
+
+        await asyncio.gather(*[process(i, r) for i, r in enumerate(records)])
+
+    return records
+
+
+def print_tps_summary(records: list[dict]) -> None:
+    all_tps = [s for r in records for s in (r.get("tps_scores") or []) if s is not None]
+    if not all_tps:
+        print("No valid TPS scores.", file=sys.stderr)
+        return
+    arr = np.array(all_tps)
+    all_rkl = [x for r in records for x in (r.get("tool_call_turn_reverse_kl") or []) if x is not None]
+    print("=== Turn Preference Shift (TPS) summary ===")
+    print(f"Samples with ≥1 TPS score: {sum(1 for r in records if any(s is not None for s in (r.get('tps_scores') or [])))}/{len(records)}")
+    print(f"Total TPS values:          {len(arr)}")
+    print(f"TPS mean ± std:            {arr.mean():.5f} ± {arr.std():.5f}")
+    print(f"TPS min / max:             {arr.min():.5f} / {arr.max():.5f}")
+    print(f"% turns with positive TPS: {(arr > 0).mean()*100:.1f}%")
+    if all_rkl:
+        r = np.array(all_rkl, dtype=np.float64)
+        print(f"Tool-call avg RKL mean±std:{r.mean():.5f} ± {r.std():.5f}")
+
+
+# ---------------------------------------------------------------------------
+# TPS HTML report
+# ---------------------------------------------------------------------------
+
+def _tps_color(score: float) -> str:
+    """Green for positive TPS, red for negative."""
+    if score >= 0:
+        return "#4caf50"
+    return "#e53935"
+
+
+def _fmt_prob(p: float | None) -> str:
+    if p is None or not math.isfinite(p):
+        return "N/A"
+    if p <= 0:
+        return "0"
+    if p < 1e-4:
+        return f"{p:.3e}"
+    return f"{p:.6f}"
+
+
+def _render_tps_sample_html(idx: int, rec: dict, vmax: float) -> str:
+    tps_scores: list[float | None] = rec.get("tps_scores") or []
+    margins: list[float | None] = rec.get("tps_margins") or []
+    gt_probs: list[float | None] = rec.get("tps_gt_probs") or []
+    pred_probs: list[float | None] = rec.get("tps_pred_probs") or []
+    turn_tool_rkl: list[float | None] = rec.get("tool_call_turn_reverse_kl") or []
+    turn_tool_rkl_counts: list[int] = rec.get("tool_call_turn_token_counts") or []
+    gold_text = rec.get("tps_gold_text", "")
+    pred_text = rec.get("tps_pred_text", "")
+
+    prompt = rec.get("prompt") or rec.get("original_prompt") or ""
+    question = ""
+    if isinstance(prompt, list):
+        for m in reversed(prompt):
+            if isinstance(m, dict) and m.get("role") == "user":
+                question = str(m.get("content", ""))[:300]
+                break
+    elif isinstance(prompt, str):
+        question = prompt[:300]
+
+    status = rec.get("status", "")
+    has_answer = (rec.get("metadata") or {}).get("has_answer", "?")
+
+    valid_tps = [s for s in tps_scores if s is not None]
+    avg_tps = float(np.mean(valid_tps)) if valid_tps else None
+    valid_rkl = [x for x in turn_tool_rkl if x is not None]
+    avg_rkl = float(np.mean(valid_rkl)) if valid_rkl else None
+    m0 = margins[0] if margins else None
+    mn = margins[-1] if len(margins) > 1 else None
+
+    if tps_scores:
+        avg_str = f"{avg_tps:+.4f}" if avg_tps is not None else "N/A"
+        avg_rkl_str = f"{avg_rkl:+.4f}" if avg_rkl is not None else "N/A"
+        m0_str = f"{m0:.4f}" if m0 is not None else "N/A"
+        mn_str = f"{mn:.4f}" if mn is not None else "N/A"
+        badge_cls = "pos" if (avg_tps or 0) > 0 else "neg"
+        header = f"""<div class="sample-header">
+      <span class="sample-id">Sample #{idx}</span>
+      <span class="badge {badge_cls}">avg TPS={avg_str}</span>
+      <span class="badge {'neg' if (avg_rkl or 0) > 0 else 'pos'}">avg tool-RKL={avg_rkl_str}</span>
+      <span class="badge neu">turns={len(tps_scores)}</span>
+      <span class="badge {'pos' if (m0 or 0) > 0 else 'neg'}">M₀={m0_str}</span>
+      <span class="badge {'pos' if (mn or 0) > 0 else 'neg'}">Mₙ={mn_str}</span>
+      <span class="badge neu">has_answer={has_answer} status={html.escape(str(status))}</span>
+    </div>"""
+    else:
+        header = f"""<div class="sample-header">
+      <span class="sample-id">Sample #{idx}</span>
+      <span class="badge neg">no TPS scores</span>
+      <span class="badge neu">has_answer={has_answer} status={html.escape(str(status))}</span>
+    </div>"""
+
+    if question:
+        header += f'\n    <div class="question"><b>Q:</b> {html.escape(question)}</div>'
+    if gold_text:
+        header += f'\n    <div class="question"><b>Gold:</b> {html.escape(gold_text[:300])}</div>'
+    if pred_text:
+        match_cls = "pos" if pred_text.strip() == gold_text.strip() else "neg"
+        header += f'\n    <div class="question {match_cls}"><b>Pred:</b> {html.escape(pred_text[:300])}</div>'
+
+    # Bar chart
+    bar_rows = ""
+    for k, score in enumerate(tps_scores):
+        turn_label = f"T{k+1}"
+        if score is None:
+            bar_rows += f'<div class="tps-bar-row" title="Turn {k+1}: N/A"><span class="tps-lbl">{turn_label}</span><span class="tps-val">N/A</span></div>\n'
+        else:
+            pct = min(abs(score) / vmax, 1.0) * 50  # max 50% of container width
+            color = _tps_color(score)
+            direction = "right" if score >= 0 else "left"
+            bar_rows += (
+                f'<div class="tps-bar-row {direction}" title="Turn {k+1}: Δ={score:+.5f}">'
+                f'<span class="tps-lbl">{turn_label}</span>'
+                f'<span class="tps-bar-fill" style="width:{pct:.2f}%;background:{color}"></span>'
+                f'<span class="tps-val">{score:+.4f}</span>'
+                f'</div>\n'
+            )
+    bars_html = f'<div class="tps-bars">{bar_rows}</div>' if bar_rows else ""
+
+    # Margin table
+    margin_html = ""
+    if margins:
+        rows_html = ""
+        for k, m in enumerate(margins):
+            g_prob = gt_probs[k] if k < len(gt_probs) else None
+            p_prob = pred_probs[k] if k < len(pred_probs) else None
+            g_prob_str = _fmt_prob(g_prob)
+            p_prob_str = _fmt_prob(p_prob)
+            if g_prob is None or p_prob is None:
+                prob_cls = "neu"
+            elif g_prob > p_prob:
+                prob_cls = "pos"
+            elif g_prob < p_prob:
+                prob_cls = "neg"
+            else:
+                prob_cls = "neu"
+            m_str = f"{m:.5f}" if m is not None else "N/A"
+            m_cls = "pos" if (m or 0) > 0 else "neg"
+            if k == 0:
+                d_str, d_cls = "—", "neu"
+            else:
+                d = tps_scores[k - 1] if k - 1 < len(tps_scores) else None
+                d_str = f"{d:+.5f}" if d is not None else "N/A"
+                d_cls = "pos" if (d or 0) > 0 else "neg"
+            if k == 0:
+                rkl = None
+                rkl_n = 0
+            else:
+                rkl = turn_tool_rkl[k - 1] if (k - 1) < len(turn_tool_rkl) else None
+                rkl_n = int(turn_tool_rkl_counts[k - 1]) if (k - 1) < len(turn_tool_rkl_counts) else 0
+            rkl_str = f"{rkl:+.5f}" if rkl is not None else "N/A"
+            if rkl_n > 0 and rkl is not None:
+                rkl_str += f" (n={rkl_n})"
+            rkl_cls = "neg" if (rkl or 0) > 0 else "pos"
+            rows_html += (
+                f'<tr><td>S<sub>{k}</sub></td>'
+                f'<td class="{prob_cls}">{g_prob_str}</td>'
+                f'<td class="{prob_cls}">{p_prob_str}</td>'
+                f'<td class="{rkl_cls}">{rkl_str}</td>'
+                f'<td class="{m_cls}">{m_str}</td>'
+                f'<td class="{d_cls}">{d_str}</td></tr>\n'
+            )
+        margin_html = (
+            '<table class="margin-table">'
+            '<tr><th>Prefix</th><th>P(gt|S<sub>k</sub>)</th><th>P(pred|S<sub>k</sub>)</th>'
+            '<th>Tool-call Avg RKL<sub>k</sub> (base-hinted)</th><th>Margin M<sub>k</sub></th><th>TPS Δ<sub>k</sub></th></tr>'
+            + rows_html + "</table>"
+        )
+
+    return f'<div class="sample">{header}{bars_html}{margin_html}</div>'
+
+
+def write_tps_html_report(
+    records: list[dict],
+    out_path: Path,
+    *,
+    title: str = "Turn Preference Shift (TPS) Report",
+    vmax: float | None = None,
+) -> None:
+    all_tps = [s for r in records for s in (r.get("tps_scores") or []) if s is not None]
+    if vmax is None:
+        arr = np.abs(np.array(all_tps)) if all_tps else np.array([1.0])
+        vmax = float(np.percentile(arr, 95)) if len(arr) > 0 else 1.0
+        vmax = max(vmax, 0.01)
+
+    global_stats = ""
+    if all_tps:
+        arr = np.array(all_tps)
+        n_samples = sum(1 for r in records if any(s is not None for s in (r.get("tps_scores") or [])))
+        all_tool_rkl = [x for r in records for x in (r.get("tool_call_turn_reverse_kl") or []) if x is not None]
+        tool_rkl_row = ""
+        if all_tool_rkl:
+            r = np.array(all_tool_rkl, dtype=np.float64)
+            tool_rkl_row = (
+                f"<tr><th>Tool-call Avg RKL mean ± std</th><td>{r.mean():.5f} ± {r.std():.5f}</td></tr>"
+            )
+        global_stats = f"""
+        <table class="stats-table">
+          <tr><th>Samples with TPS</th><td>{n_samples} / {len(records)}</td></tr>
+          <tr><th>Total TPS values</th><td>{len(arr)}</td></tr>
+          <tr><th>TPS mean ± std</th><td>{arr.mean():.5f} ± {arr.std():.5f}</td></tr>
+          <tr><th>TPS min / max</th><td>{arr.min():.5f} / {arr.max():.5f}</td></tr>
+          <tr><th>% turns with positive TPS</th><td>{(arr > 0).mean()*100:.1f}%</td></tr>
+          {tool_rkl_row}
+          <tr><th>Color scale ±vmax</th><td>±{vmax:.4f}</td></tr>
+        </table>
+        <div class="legend">
+          <span style="color:#4caf50">&#9646;</span> Positive TPS: turn shifts toward ground truth &nbsp;&nbsp;
+          <span style="color:#e53935">&#9646;</span> Negative TPS: turn shifts toward model's own prediction
+          <br>
+          <span>Probabilities are geometric mean token probabilities: P = exp(length-normalized log-prob).</span>
+          <br>
+          <span>Tool-call Avg RKL<sub>k</sub> is token-average (log p_base - log p_hinted) on tokens inside each turn's &lt;tool_call&gt;...&lt;/tool_call&gt; body.</span>
+          <br>
+          <span>TPS scoring text uses strict answer wrapping by default: &lt;answer&gt;...&lt;/answer&gt;.</span>
+        </div>
+        """
+
+    samples_html = "\n".join(
+        _render_tps_sample_html(i, r, vmax) for i, r in enumerate(records)
+    )
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{html.escape(title)}</title>
+<style>
+  body {{ font-family: monospace; font-size: 13px; margin: 20px; background: #f9f9f9; }}
+  h1 {{ font-size: 16px; margin-bottom: 6px; }}
+  .stats-table {{ border-collapse: collapse; margin-bottom: 10px; }}
+  .stats-table th, .stats-table td {{ border: 1px solid #ccc; padding: 3px 10px; text-align: left; }}
+  .stats-table th {{ background: #eee; }}
+  .legend {{ margin: 8px 0 16px 0; font-size: 12px; }}
+  .sample {{ border: 1px solid #ddd; border-radius: 4px; margin: 10px 0;
+             padding: 8px 12px; background: #fff; }}
+  .sample-header {{ margin-bottom: 4px; }}
+  .sample-id {{ font-weight: bold; margin-right: 8px; }}
+  .badge {{ display: inline-block; padding: 1px 6px; border-radius: 3px;
+            font-size: 11px; margin-right: 4px; }}
+  .badge.pos {{ background: #c8f7c5; }}
+  .badge.neg {{ background: #f7c5c5; }}
+  .badge.neu {{ background: #e8e8e8; }}
+  .question {{ color: #555; margin: 3px 0; font-size: 12px; }}
+  .question.pos {{ color: #2e7d32; }}
+  .question.neg {{ color: #c62828; }}
+  /* TPS bar chart */
+  .tps-bars {{ margin: 10px 0 6px 0; }}
+  .tps-bar-row {{ display: flex; align-items: center; margin: 2px 0; font-size: 11px; height: 18px; }}
+  .tps-lbl {{ width: 28px; text-align: right; margin-right: 8px; color: #444; flex-shrink: 0; }}
+  .tps-bar-fill {{ display: inline-block; height: 14px; border-radius: 2px; min-width: 2px; }}
+  .tps-val {{ margin-left: 8px; font-family: monospace; white-space: nowrap; }}
+  /* Margin table */
+  .margin-table {{ border-collapse: collapse; font-size: 11px; margin: 8px 0; }}
+  .margin-table th, .margin-table td {{ border: 1px solid #ddd; padding: 2px 10px; }}
+  .margin-table th {{ background: #f5f5f5; }}
+  .pos {{ color: #2e7d32; }}
+  .neg {{ color: #c62828; }}
+  .neu {{ color: #555; }}
+  #search {{ margin: 10px 0; padding: 4px 8px; width: 300px; font-size: 13px; }}
+  .hidden {{ display: none; }}
+</style>
+</head>
+<body>
+<h1>{html.escape(title)}</h1>
+{global_stats}
+<input id="search" type="text" placeholder="Filter samples by keyword…" oninput="filterSamples(this.value)">
+<div id="samples-container">
+{samples_html}
+</div>
+<script>
+function filterSamples(q) {{
+  q = q.toLowerCase();
+  document.querySelectorAll('#samples-container .sample').forEach(el => {{
+    el.classList.toggle('hidden', q !== '' && !el.textContent.toLowerCase().includes(q));
+  }});
+}}
+</script>
+</body>
+</html>"""
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_doc, encoding="utf-8")
+    print(f"TPS HTML report saved to {out_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -597,6 +1430,14 @@ def load_records(path: Path) -> list[dict]:
     return records
 
 
+def save_records(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(f"Saved enriched records to {path}", file=sys.stderr)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -632,6 +1473,34 @@ def main() -> int:
     parser.add_argument("--vmax", type=float, default=None,
                         help="Color scale ±vmax nats (default: 95th percentile of |Δ|)")
     parser.add_argument("--no-progress", action="store_true")
+    parser.add_argument(
+        "--save-jsonl",
+        type=Path,
+        default=None,
+        help="Optional path to save enriched records JSONL (stats, and TPS fields in TPS mode).",
+    )
+
+    parser.add_argument(
+        "--tps",
+        "--evaluate-turns-score",
+        dest="tps",
+        action="store_true",
+        help=(
+            "Compute Turn Preference Shift (TPS) scores instead of base-vs-hinted comparison. "
+            "For each turn prefix S_k, scores the ground-truth answer and the model's final "
+            "predicted answer, then computes Δ_k = M_k − M_{k-1} where "
+            "M_k = (1/|y*|)·log q(y*|S_k) − (1/|ŷ|)·log q(ŷ|S_k). "
+            "Positive Δ_k means the turn improved the model's preference toward the ground truth."
+        ),
+    )
+    parser.add_argument(
+        "--no-tps-answer-wrap",
+        action="store_true",
+        help=(
+            "Disable strict <answer>...</answer> wrapping for TPS scoring text. "
+            "Default is strict wrapping enabled."
+        ),
+    )
     args = parser.parse_args()
 
     if not args.jsonl.exists():
@@ -639,8 +1508,11 @@ def main() -> int:
         return 1
 
     if not args.teacher_with_gold and not args.teacher_with_hint:
-        print("Warning: neither --teacher-with-gold nor --teacher-with-hint specified. "
-              "Both prompts will be identical.", file=sys.stderr)
+        print(
+            "Warning: neither --teacher-with-gold nor --teacher-with-hint specified. "
+            "Base and hinted prompts will be identical.",
+            file=sys.stderr,
+        )
 
     records = load_records(args.jsonl)
     if not records:
@@ -653,28 +1525,59 @@ def main() -> int:
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
 
-    records = asyncio.run(run_logprobs(
-        records, tokenizer, args.model_url,
-        inject_gold=args.teacher_with_gold,
-        inject_hint=args.teacher_with_hint,
-        hint_max_steps=args.hint_max_steps,
-        max_length=args.max_length,
-        timeout=args.timeout,
-        concurrency=args.concurrency,
-        progress=not args.no_progress,
-    ))
+    if args.tps:
+        # ── TPS mode ─────────────────────────────────────────────────────────
+        # Also compute per-turn tool-call reverse-kl on <tool_call> body tokens:
+        # mean(log p_base - log p_hinted) over tokens in each tool-calling turn.
+        records = asyncio.run(run_logprobs(
+            records, tokenizer, args.model_url,
+            inject_gold=args.teacher_with_gold,
+            inject_hint=args.teacher_with_hint,
+            hint_max_steps=args.hint_max_steps,
+            max_length=args.max_length,
+            timeout=args.timeout,
+            concurrency=args.concurrency,
+            progress=not args.no_progress,
+        ))
+        records = compute_tool_call_turn_reverse_kl(records, tokenizer)
 
-    records = compute_stats(records, loss_mask_only=args.loss_mask_only)
-    print_summary(records)
-
-    mode = ("gold" if args.teacher_with_gold else "") + ("hint" if args.teacher_with_hint else "") or "none"
-    title = f"Policy dist: hinted({mode}) vs base — {args.jsonl.name}"
-    write_html_report(
-        records, args.out,
-        title=title,
-        max_tokens_per_sample=args.max_tokens_per_sample,
-        vmax=args.vmax,
-    )
+        records = asyncio.run(run_tps(
+            records, tokenizer, args.model_url,
+            answer_wrap=not args.no_tps_answer_wrap,
+            max_length=args.max_length,
+            timeout=args.timeout,
+            concurrency=args.concurrency,
+            progress=not args.no_progress,
+        ))
+        print_tps_summary(records)
+        if args.save_jsonl is not None:
+            save_records(args.save_jsonl, records)
+        title = f"TPS — {args.jsonl.name}"
+        write_tps_html_report(records, args.out, title=title, vmax=args.vmax)
+    else:
+        # ── Base-vs-hinted mode (original behaviour) ──────────────────────────
+        records = asyncio.run(run_logprobs(
+            records, tokenizer, args.model_url,
+            inject_gold=args.teacher_with_gold,
+            inject_hint=args.teacher_with_hint,
+            hint_max_steps=args.hint_max_steps,
+            max_length=args.max_length,
+            timeout=args.timeout,
+            concurrency=args.concurrency,
+            progress=not args.no_progress,
+        ))
+        records = compute_stats(records, loss_mask_only=args.loss_mask_only)
+        print_summary(records)
+        if args.save_jsonl is not None:
+            save_records(args.save_jsonl, records)
+        mode = ("gold" if args.teacher_with_gold else "") + ("hint" if args.teacher_with_hint else "") or "none"
+        title = f"Policy dist: hinted({mode}) vs base — {args.jsonl.name}"
+        write_html_report(
+            records, args.out,
+            title=title,
+            max_tokens_per_sample=args.max_tokens_per_sample,
+            vmax=args.vmax,
+        )
     return 0
 
 

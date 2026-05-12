@@ -135,8 +135,10 @@ class RolloutManager:
             self._try_ci_fault_injection()
         data, metrics = self._get_rollout_data(rollout_id=rollout_id)
         self._save_debug_rollout_data(data, rollout_id=rollout_id, evaluation=False)
-        _log_rollout_data(rollout_id, self.args, data, metrics, time.time() - start_time)
-        data = self._convert_samples_to_train_data(data)
+        rollout_time = time.time() - start_time
+        samples = data
+        data = self._convert_samples_to_train_data(samples)
+        _log_rollout_data(rollout_id, self.args, samples, metrics, rollout_time)
         return self._split_train_data_by_dp(data, self.train_parallel_config["dp_size"])
 
     def eval(self, rollout_id):
@@ -319,10 +321,12 @@ class RolloutManager:
                 rewards = rewards.view(-1, rewards.shape[-1])
             mean = rewards.mean(dim=-1, keepdim=True)
             rewards = rewards - mean
+            std = rewards.std(dim=-1, keepdim=True)
+            zero_std_mask = std <= 1e-12
 
             if self.args.advantage_estimator in ["grpo", "gspo"] and self.args.grpo_std_normalization:
-                std = rewards.std(dim=-1, keepdim=True)
                 rewards = rewards / (std + 1e-6)
+            rewards = torch.where(zero_std_mask, torch.zeros_like(rewards), rewards)
 
             return raw_rewards, rewards.flatten().tolist()
 
@@ -389,6 +393,81 @@ class RolloutManager:
         else:
             train_data["success_mask"] = [_is_success_reward(r) for r in train_data["raw_reward"]]
 
+        # Advantage diagnostics by sample label (positive/negative):
+        # - main advantage: scalar training advantage signal from `rewards`
+        # - turn advantage: mean of sample.turn_advantages over response tokens (when available)
+        # - turn advantage abs: mean(|sample.turn_advantages|) over response tokens
+        def _extract_main_advantage_fallback(sample):
+            md = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
+            if isinstance(md, dict) and md.get("search_r1_raw_reward") is not None:
+                return float(md.get("search_r1_raw_reward", 0.0))
+            r = getattr(sample, "reward", None)
+            if isinstance(r, dict):
+                for k in ("raw_reward", "outcome_reward", "reward", "value", "score"):
+                    vv = r.get(k, None)
+                    if isinstance(vv, (int, float)):
+                        return float(vv)
+                return 0.0
+            if isinstance(r, (int, float)):
+                return float(r)
+            return 0.0
+
+        def _to_float_or_none(v):
+            if isinstance(v, (int, float, np.number)):
+                return float(v)
+            if torch.is_tensor(v) and v.numel() == 1:
+                return float(v.item())
+            return None
+
+        def _extract_turn_advantage_stats(sample):
+            ta = getattr(sample, "turn_advantages", None)
+            if isinstance(ta, list) and len(ta) > 0:
+                vals = [float(x) for x in ta]
+                mean_v = float(sum(vals) / len(vals))
+                abs_mean_v = float(sum(abs(v) for v in vals) / len(vals))
+                return mean_v, abs_mean_v, True
+            return 0.0, 0.0, False
+
+        main_pos_vals: list[float] = []
+        main_neg_vals: list[float] = []
+        main_pos_cnt: list[int] = []
+        main_neg_cnt: list[int] = []
+        turn_pos_vals: list[float] = []
+        turn_neg_vals: list[float] = []
+        turn_pos_abs_vals: list[float] = []
+        turn_neg_abs_vals: list[float] = []
+        turn_pos_cnt: list[int] = []
+        turn_neg_cnt: list[int] = []
+        for i, s in enumerate(samples):
+            is_pos = bool(train_data["success_mask"][i])
+            main_adv = _to_float_or_none(rewards[i]) if i < len(rewards) else None
+            if main_adv is None:
+                main_adv = _extract_main_advantage_fallback(s)
+            turn_adv_mean, turn_adv_abs_mean, has_turn_adv = _extract_turn_advantage_stats(s)
+
+            main_pos_vals.append(main_adv if is_pos else 0.0)
+            main_neg_vals.append(main_adv if not is_pos else 0.0)
+            main_pos_cnt.append(1 if is_pos else 0)
+            main_neg_cnt.append(1 if not is_pos else 0)
+
+            turn_pos_vals.append(turn_adv_mean if (is_pos and has_turn_adv) else 0.0)
+            turn_neg_vals.append(turn_adv_mean if ((not is_pos) and has_turn_adv) else 0.0)
+            turn_pos_abs_vals.append(turn_adv_abs_mean if (is_pos and has_turn_adv) else 0.0)
+            turn_neg_abs_vals.append(turn_adv_abs_mean if ((not is_pos) and has_turn_adv) else 0.0)
+            turn_pos_cnt.append(1 if (is_pos and has_turn_adv) else 0)
+            turn_neg_cnt.append(1 if ((not is_pos) and has_turn_adv) else 0)
+
+        train_data["advantage/main_positive"] = main_pos_vals
+        train_data["advantage/main_negative"] = main_neg_vals
+        train_data["advantage/main_positive_sample_count"] = main_pos_cnt
+        train_data["advantage/main_negative_sample_count"] = main_neg_cnt
+        train_data["advantage/turn_positive"] = turn_pos_vals
+        train_data["advantage/turn_negative"] = turn_neg_vals
+        train_data["advantage/turn_positive_abs"] = turn_pos_abs_vals
+        train_data["advantage/turn_negative_abs"] = turn_neg_abs_vals
+        train_data["advantage/turn_positive_sample_count"] = turn_pos_cnt
+        train_data["advantage/turn_negative_sample_count"] = turn_neg_cnt
+
         # Search-R1 div-by-tool-calls: pass raw (unweighted) reward for wandb logging
         if any(getattr(s, "metadata", None) and s.metadata.get("search_r1_raw_reward") is not None for s in samples):
             train_data["search_r1_raw_reward"] = [
@@ -426,6 +505,35 @@ class RolloutManager:
                 else 0.0
                 for s in samples
             ]
+        # Turn-level value diagnostics over valid multi-turn samples.
+        turn_value_mean_vals: list[float] = []
+        turn_value_s0_vals: list[float] = []
+        turn_value_sn_vals: list[float] = []
+        v_gain_sn_s0_vals: list[float] = []
+        delta_v_abs_mean_vals: list[float] = []
+        delta_v_abs_p90_vals: list[float] = []
+        for s in samples:
+            md = getattr(s, "metadata", None)
+            if not isinstance(md, dict) or int(md.get("search_r1_turn_value_mean_valid", 0)) <= 0:
+                continue
+            turn_value_mean_vals.append(float(md.get("search_r1_turn_value_mean", 0.0)))
+            turn_value_s0_vals.append(float(md.get("search_r1_turn_value_s0", 0.0)))
+            turn_value_sn_vals.append(float(md.get("search_r1_turn_value_sn", 0.0)))
+            v_gain_sn_s0_vals.append(float(md.get("search_r1_v_gain_sn_s0", 0.0)))
+            delta_v_abs_mean_vals.append(float(md.get("search_r1_delta_v_abs_mean", 0.0)))
+            delta_v_abs_p90_vals.append(float(md.get("search_r1_delta_v_abs_p90", 0.0)))
+        if turn_value_mean_vals:
+            train_data["advantage/turn_value_mean"] = turn_value_mean_vals
+        if turn_value_s0_vals:
+            train_data["advantage/turn_value_s0_mean"] = turn_value_s0_vals
+        if turn_value_sn_vals:
+            train_data["advantage/turn_value_sn_mean"] = turn_value_sn_vals
+        if v_gain_sn_s0_vals:
+            train_data["advantage/v_gain_sn_s0"] = v_gain_sn_s0_vals
+        if delta_v_abs_mean_vals:
+            train_data["advantage/delta_v_abs_mean"] = delta_v_abs_mean_vals
+        if delta_v_abs_p90_vals:
+            train_data["advantage/delta_v_abs_p90"] = delta_v_abs_p90_vals
 
         _tcp = "tool_calls/positive_tool_calling"
         _tcn = "tool_calls/negative_tool_calling"
@@ -486,6 +594,22 @@ class RolloutManager:
         teacher_log_probs = _collect_optional_response_aligned_field("teacher_log_probs")
         if teacher_log_probs is not None:
             train_data["teacher_log_probs"] = teacher_log_probs
+
+        # turn_advantages may be None for single-turn samples even when response_length > 0,
+        # so we cannot use _collect_optional_response_aligned_field (which raises on that case).
+        # Collect only when at least one sample has non-None turn_advantages.
+        raw_turn_advs = [getattr(s, "turn_advantages", None) for s in samples]
+        if any(ta is not None for ta in raw_turn_advs):
+            # Fill missing entries with None so loss.py can detect per-sample presence.
+            train_data["turn_advantages"] = raw_turn_advs
+        raw_turn_adv_masks = [getattr(s, "turn_adv_mask", None) for s in samples]
+        if any(tm is not None for tm in raw_turn_adv_masks):
+            # Fill missing entries with None so loss.py can detect per-sample presence.
+            train_data["turn_adv_masks"] = raw_turn_adv_masks
+        raw_turn_adv_weights = [getattr(s, "turn_adv_weights", None) for s in samples]
+        if any(tw is not None for tw in raw_turn_adv_weights):
+            # Fill missing entries with None so loss.py can detect per-sample presence.
+            train_data["turn_adv_weights"] = raw_turn_adv_weights
         teacher_topk_ids = _collect_optional_response_aligned_field("teacher_topk_ids")
         if teacher_topk_ids is not None:
             train_data["teacher_topk_ids"] = teacher_topk_ids
@@ -559,12 +683,25 @@ class RolloutManager:
                 "teacher_topk_logprobs",
                 "teacher_topk_probs",
                 "opd_token_mask",
+                "turn_advantages",
+                "turn_adv_masks",
+                "turn_adv_weights",
                 "zero_advantage",
                 "success_mask",
                 "tool_calls/positive_tool_calling",
                 "tool_calls/negative_tool_calling",
                 "tool_calls/positive_sample_count",
                 "tool_calls/negative_sample_count",
+                "advantage/main_positive",
+                "advantage/main_negative",
+                "advantage/main_positive_sample_count",
+                "advantage/main_negative_sample_count",
+                "advantage/turn_positive",
+                "advantage/turn_negative",
+                "advantage/turn_positive_abs",
+                "advantage/turn_negative_abs",
+                "advantage/turn_positive_sample_count",
+                "advantage/turn_negative_sample_count",
             ]:
                 if key not in data:
                     continue
@@ -577,6 +714,12 @@ class RolloutManager:
                 "search_r1_combined_reward_pre_norm",
                 "format_reward",
                 "search_r1_success_tool_bonus",
+                "advantage/turn_value_mean",
+                "advantage/turn_value_s0_mean",
+                "advantage/turn_value_sn_mean",
+                "advantage/v_gain_sn_s0",
+                "advantage/delta_v_abs_mean",
+                "advantage/delta_v_abs_p90",
                 "total_lengths",
             ]:
                 if key not in data:
@@ -821,7 +964,10 @@ def _start_router(args):
 
         logger.info(f"Launch router with args: {router_args}")
 
-    process = multiprocessing.Process(
+    # Use spawn to avoid forking a Ray actor process that may already host
+    # event-loop threads (uvloop/libuv), which can trigger native aborts.
+    mp_ctx = multiprocessing.get_context("spawn")
+    process = mp_ctx.Process(
         target=run_router,
         args=(router_args,),
     )

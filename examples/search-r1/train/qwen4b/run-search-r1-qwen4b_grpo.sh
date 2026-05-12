@@ -123,7 +123,7 @@ GRPO_ARGS=(
    --kl-loss-type low_var_kl
    --entropy-coef 0.00
    --eps-clip 0.2
-   --eps-clip-high 0.28
+   --eps-clip-high 0.2
    --calculate-per-token-loss
    # Upweight PG loss on tool-calling tokens (1.0 = no-op; e.g. 2.0 doubles their PG loss)
    --toolcall-pg-loss-weight ${TOOLCALL_PG_LOSS_WEIGHT:-1.0}
